@@ -155,13 +155,14 @@ export function measure({ sim, stats, geo, heatCells, ground, heatOn }) {
   // highest point of the roof, then look downstream for reversed / stalled flow next to the skin
   let peakX = geo.xmin;
   for (let x = geo.xmin; x <= geo.xmax; x++) if (geo.top[x] >= 0 && geo.top[x] <= geo.top[peakX]) peakX = x;
-  // start a bit ahead of the peak: blunt fronts separate at the leading edge
+  // separation = first point along the upper surface where the averaged flow next to the skin
+  // runs backwards (stagnation at the nose is slow but never reversed, so it is not mistaken for it)
   let sepX = -1;
   for (let x = geo.xmin + 1; x <= geo.xmax; x++) {
     const t = geo.top[x];
-    if (t < 1) continue;
+    if (t < 3) continue;
     const i1 = (t - 1) * nx + x, i2 = (t - 2) * nx + x;
-    if (avgUx[i1] < 0.05 * U && (t < 2 || avgUx[i2] < 0.25 * U)) { sepX = x; break; }
+    if (avgUx[i1] < -0.02 * U || avgUx[i2] < -0.02 * U) { sepX = x; break; }
   }
   out.separation = sepX < 0 ? null : (sepX - geo.xmin) / geo.length;
   out.peak = (peakX - geo.xmin) / geo.length;
@@ -171,6 +172,7 @@ export function measure({ sim, stats, geo, heatCells, ground, heatOn }) {
     let hi = -1, hv = 0;
     for (let i = 0; i < sim.N; i++) if (!sim.solid[i] && avgT[i] > hv) { hv = avgT[i]; hi = i; }
     out.hot = hi >= 0 ? { x: hi % nx, y: (hi / nx) | 0, value: (hv / HEAT_REF) * 100 } : null;
+    if (out.hot) out.hotStagnant = stats.avgSpeed[hi] < 0.3 * U;
   }
   return out;
 }
@@ -186,7 +188,7 @@ export function insight(m, geo, markers, nx, ny) {
   let where = null;
   if (m.separation !== null) {
     const f = m.separation;
-    where = f < 0.12 ? 'right at the nose' : f < 0.35 ? 'over the bonnet' : f < 0.6 ? 'at the roof' : f < 0.88 ? 'at the rear window' : 'at the tail';
+    where = f < 0.12 ? 'right at the front edge' : f < 0.4 ? 'early, just past the front' : f < 0.62 ? 'around the roof' : f < 0.9 ? 'at the rear window' : 'at the tail';
   }
   const wakeTxt = m.wakeCapped
     ? `a wake that reaches past the end of the measured zone (more than ${m.wakeMax.toFixed(1)} car lengths)`
@@ -221,8 +223,31 @@ export function insight(m, geo, markers, nx, ny) {
       const names = { engine: 'the engine', frontBrake: 'the front brake', rearBrake: 'the rear brake', exhaust: 'the exhaust' };
       place = list.length ? `next to ${names[list[0]]}` : 'near the body';
     }
-    const dead = m.hotStagnant ? ', where the air barely moves' : '';
+    const dead = m.hotStagnant ? ', in a pocket of slow air' : '';
     s.push(`Heat builds up ${place}${dead}.`);
   }
   return s.join(' ');
+}
+
+// ----- A/B comparison -----
+// better: -1 = lower is better, +1 = higher is better, 0 = neutral
+export const AB_ROWS = [
+  { key: 'drag', label: 'Drag index', better: -1, fmt: (v) => v.toFixed(3) },
+  { key: 'lift', label: 'Lift index (− = downforce)', better: -1, fmt: (v) => (v > 0 ? '+' : '') + v.toFixed(3), abs: 0.03 },
+  { key: 'wake', label: 'Wake (car lengths)', better: -1, fmt: (v, m) => (m.wakeCapped ? '>' : '') + v.toFixed(2) },
+  { key: 'uUnder', label: 'Air under car (× wind)', better: 0, fmt: (v) => v.toFixed(2) },
+  { key: 'engine', label: 'Engine air heat', better: -1, fmt: (v) => v.toFixed(0), get: (m) => m.sourceHeat.engine },
+  { key: 'heatUnderMax', label: 'Max heat under car', better: -1, fmt: (v) => v.toFixed(0) },
+];
+
+/** Relative change from a to b, with a "marginal" flag when it is too small to matter. */
+export function compare(row, a, b) {
+  if (a === undefined || b === undefined || a === null || b === null) return null;
+  if (row.abs !== undefined && Math.abs(a) < row.abs * 3) {
+    const d = b - a;
+    return { text: (d > 0 ? '+' : '') + d.toFixed(3), marginal: Math.abs(d) < row.abs, sign: Math.sign(d) };
+  }
+  if (Math.abs(a) < 1e-9) return null;
+  const r = (b - a) / Math.abs(a);
+  return { text: (r > 0 ? '+' : '') + (r * 100).toFixed(1) + '%', marginal: Math.abs(r) < 0.03, sign: Math.sign(r) };
 }

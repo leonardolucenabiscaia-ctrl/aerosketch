@@ -2,7 +2,7 @@
 import { LBM, MAX_U, minViscosity } from './lbm.js';
 import { FieldRenderer, Smoke, PALETTES, LEGENDS } from './render.js';
 import { Sketch, MARKERS } from './draw.js';
-import { FlowStats, HEAT_REF } from './metrics.js';
+import { FlowStats, HEAT_REF, geometry, measure, insight, AB_ROWS, compare } from './metrics.js';
 import { PRESETS, presetIcon } from './presets.js';
 
 const RES = { low: [192, 96], medium: [256, 128], high: [384, 192] };
@@ -25,6 +25,9 @@ const SOURCE_POWER = { engine: 1, frontBrake: 0.6, rearBrake: 0.45, exhaust: 0.8
 const P_MAX = 0.035; // engine heat per step at 100% output (lattice units)
 let stats;
 let heatCells = {};
+let geo = null;
+let lastMeasure = null;
+const saved = { A: null, B: null };
 
 const stage = $('#stage');
 const fieldCanvas = $('#field');
@@ -119,7 +122,9 @@ function frame(now) {
   requestAnimationFrame(frame);
   resizeCanvases();
   if (state.shapeDirty) {
-    sim.setSolid(sketch.getMask(sim.nx, sim.ny));
+    const mask = sketch.getMask(sim.nx, sim.ny);
+    sim.setSolid(mask);
+    geo = geometry(mask, sim.nx, sim.ny);
     state.shapeDirty = false;
     state.heatDirty = true;
     stats.reset();
@@ -154,6 +159,10 @@ function frame(now) {
   smoke.update(sim, state.paused ? 0 : steps, state.dpr, state.mode === 'smoke');
   drawUi(steps);
 
+  if (now - (state.lastMetrics || 0) > 300) {
+    state.lastMetrics = now;
+    updateMetrics();
+  }
   if (now - rateT > 1000) {
     stepsRate = (stepsCounter * 1000) / (now - rateT);
     stepsCounter = 0;
@@ -162,6 +171,101 @@ function frame(now) {
   }
   lastFrame = now;
 }
+
+// ---------------- measurements ----------------
+function markersInCells() {
+  const o = {};
+  for (const [k, m] of Object.entries(sketch.markers)) if (m.on) o[k] = { x: m.x * sim.nx, y: m.y * sim.ny };
+  return o;
+}
+
+function conditions() {
+  return { wind: +$('#wind').value, visc: +$('#visc').value, ground: sim.ground, res: state.res, heat: +$('#heat').value };
+}
+
+function updateMetrics() {
+  const heatOn = +$('#heat').value > 0 && Object.values(sketch.markers).some((m) => m.on);
+  const m = geo ? measure({ sim, stats, geo, heatCells, ground: sim.ground, heatOn }) : null;
+  const settle = stats.settle;
+  const el = $('#settle');
+  el.style.setProperty('--p', `${Math.round(settle * 100)}%`);
+  el.classList.toggle('done', settle >= 1);
+  el.querySelector('b').textContent = !geo ? 'no car' : settle >= 1 ? 'settled' : 'settling…';
+  $('#metricsCard').classList.toggle('pending', settle < 1);
+  if (!m) {
+    for (const id of ['#mDrag', '#mLift', '#mWake', '#mUnder', '#mHeatUnder', '#mEngine']) $(id).textContent = '–';
+    $('#insight').textContent = 'Draw a car or pick a preset to get a reading.';
+    lastMeasure = null;
+    return;
+  }
+  m.settled = settle >= 1;
+  lastMeasure = m;
+  $('#mDrag').textContent = m.drag.toFixed(3);
+  $('#mLiftLabel').textContent = m.lift < 0 ? 'Downforce index' : 'Lift index';
+  $('#mLift').textContent = (m.lift > 0 ? '+' : '') + m.lift.toFixed(3);
+  $('#mLift').className = m.lift < -0.02 ? 'good' : '';
+  $('#mWake').textContent = m.wakeCapped ? `> ${m.wakeMax.toFixed(1)} car lengths` : `${m.wake.toFixed(1)} car lengths`;
+  $('#mUnder').textContent = m.underGap
+    ? `${Math.round(m.uUnder * 100)}% of wind (over: ${Math.round(m.uOver * 100)}%)`
+    : 'no gap: car touches the ground';
+  $('#mHeatUnder').textContent = heatOn && m.underGap ? `${m.heatUnderAvg.toFixed(0)} / ${m.heatUnderMax.toFixed(0)}` : '–';
+  $('#mEngine').textContent = m.sourceHeat.engine !== undefined ? `${m.sourceHeat.engine.toFixed(0)} / 100` : '–';
+  $('#insight').textContent = m.settled
+    ? insight(m, geo, markersInCells(), sim.nx, sim.ny)
+    : 'Measuring… the readings are averaged over time, wait until the bar fills up.';
+  challengeTick?.(m);
+}
+
+// ---------------- A/B comparison ----------------
+function saveSlot(slot) {
+  if (!lastMeasure) { toast('Draw a car first.'); return; }
+  if (!lastMeasure.settled) toast(`Saved ${slot}, but the readings had not settled yet. Save again in a few seconds for a fairer comparison.`, true, 4500);
+  else toast(`Saved as ${slot}.`);
+  saved[slot] = { m: structuredClone(lastMeasure), cond: conditions(), drawing: sketch.save() };
+  $(`#load${slot}`).disabled = false;
+  renderAB();
+}
+
+function rowValue(row, m) {
+  return row.get ? row.get(m) : m[row.key];
+}
+
+function renderAB() {
+  const tb = $('#abTable tbody');
+  const { A, B } = saved;
+  if (!A && !B) {
+    tb.innerHTML = '<tr class="ab-empty"><td colspan="4">Save two versions of your design to compare them.</td></tr>';
+    return;
+  }
+  tb.innerHTML = '';
+  for (const row of AB_ROWS) {
+    const a = A ? rowValue(row, A.m) : undefined;
+    const b = B ? rowValue(row, B.m) : undefined;
+    if (a === undefined && b === undefined) continue;
+    const tr = document.createElement('tr');
+    const c = A && B ? compare(row, a, b) : null;
+    let cls = 'neutral', txt = '';
+    if (c) {
+      txt = c.marginal ? '≈ same' : c.text;
+      if (!c.marginal && row.better !== 0) cls = c.sign === row.better ? 'down' : 'up';
+    }
+    tr.innerHTML = `<td>${row.label}</td><td>${a !== undefined ? row.fmt(a, A.m) : '–'}</td>` +
+      `<td>${b !== undefined ? row.fmt(b, B.m) : '–'}</td><td class="${cls}">${txt}</td>`;
+    tb.appendChild(tr);
+  }
+  if (A && B && JSON.stringify(A.cond) !== JSON.stringify(B.cond)) {
+    const tr = document.createElement('tr');
+    tr.className = 'ab-empty';
+    tr.innerHTML = '<td colspan="4">⚠ A and B were measured under different tunnel settings.</td>';
+    tb.appendChild(tr);
+  }
+}
+
+$('#saveA').addEventListener('click', () => saveSlot('A'));
+$('#saveB').addEventListener('click', () => saveSlot('B'));
+$('#loadA').addEventListener('click', () => saved.A && sketch.restore(saved.A.drawing));
+$('#loadB').addEventListener('click', () => saved.B && sketch.restore(saved.B.drawing));
+let challengeTick = null;
 
 // ---------------- heat ----------------
 function updateHeatSources() {
@@ -281,6 +385,7 @@ window.addEventListener('resize', resizeCanvases);
 createSim();
 sketch.loadPreset(PRESETS[0], { snapshot: false });
 buildSourceToggles();
+renderAB();
 $('#heatOut').textContent = `${$('#heat').value}%`;
 updateWindLabels();
 setMode('smoke');
