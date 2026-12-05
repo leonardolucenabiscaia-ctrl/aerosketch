@@ -1,0 +1,215 @@
+// Field rendering (colour maps) and smoke particles.
+// The field is painted into an nx*ny canvas that CSS scales up with bilinear smoothing.
+
+function hexToRgb(h) {
+  const n = parseInt(h.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** 256-entry colour lookup table packed as little-endian RGBA uint32. */
+function makeLut(stops) {
+  const cols = stops.map(hexToRgb);
+  const lut = new Uint32Array(256);
+  for (let k = 0; k < 256; k++) {
+    const t = (k / 255) * (cols.length - 1);
+    const a = Math.min(cols.length - 2, Math.floor(t));
+    const s = t - a;
+    const c = cols[a].map((v, j) => Math.round(v + (cols[a + 1][j] - v) * s));
+    lut[k] = (255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0];
+  }
+  return lut;
+}
+
+export const PALETTES = {
+  velocity: ['#070b14', '#13284d', '#1d5fa0', '#2aa7d6', '#6fe3d0', '#e9f7a8'],
+  pressure: ['#2f7bff', '#1d3f86', '#0d1422', '#7a2230', '#ff5a3c'],
+  vorticity: ['#19d3ff', '#135a7a', '#0d1422', '#7a1d63', '#ff4fc8'],
+  temperature: ['#05060d', '#2a0b4f', '#6d1a6e', '#b3325a', '#e8622c', '#f9b233', '#fdf5a6'],
+  dead: ['#0d1422', '#1b2a3d', '#33475e'],
+  smoke: ['#05080f', '#0a1322', '#0f1d33'],
+};
+
+const LUTS = Object.fromEntries(Object.entries(PALETTES).map(([k, v]) => [k, makeLut(v)]));
+
+export const LEGENDS = {
+  smoke: { title: 'Smoke tracers', low: '', high: '', note: 'Particles carried by the local air velocity' },
+  velocity: { title: 'Air speed', low: 'still', high: '1.6× wind', note: 'Magnitude of the velocity |u|' },
+  pressure: { title: 'Relative pressure', low: 'suction', high: 'stagnation', note: 'Blue = low pressure, red = high pressure' },
+  vorticity: { title: 'Vorticity', low: 'clockwise', high: 'counter-clockwise', note: 'Local spin of the air: shows vortices and the wake' },
+  temperature: { title: 'Temperature', low: 'ambient', high: 'hot', note: 'Heat carried by the air (relative units)' },
+  dead: { title: 'Dead air', low: 'moving', high: 'stagnant', note: 'Air slower than 15% of the wind (time-averaged): heat gets trapped here' },
+};
+
+export class FieldRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.resize(canvas.width, canvas.height);
+    this.tempScale = 1;
+  }
+
+  resize(nx, ny) {
+    this.canvas.width = nx;
+    this.canvas.height = ny;
+    this.img = this.ctx.createImageData(nx, ny);
+    this.buf = new Uint32Array(this.img.data.buffer);
+    this.scratch = new Float32Array(nx * ny);
+  }
+
+  /**
+   * Paint one frame.
+   * @param sim   LBM instance
+   * @param mode  one of the LEGENDS keys
+   * @param avg   optional time-averaged fields { speed } used by 'dead'
+   */
+  draw(sim, mode, avg) {
+    const { nx, ny, solid, ux, uy, rho, T } = sim;
+    const N = nx * ny;
+    const buf = this.buf;
+    const U = Math.max(sim.uIn, 0.01);
+    const solidCol = 0xff1a1410; // drawn over later by the car layer anyway
+    let lut;
+    if (mode === 'velocity' || mode === 'smoke') {
+      lut = LUTS[mode];
+      const k = mode === 'smoke' ? 0.25 * 255 / (1.6 * U) : 255 / (1.6 * U);
+      for (let i = 0; i < N; i++) {
+        if (solid[i]) { buf[i] = solidCol; continue; }
+        const s = Math.sqrt(ux[i] * ux[i] + uy[i] * uy[i]) * k;
+        buf[i] = lut[s > 255 ? 255 : s | 0];
+      }
+    } else if (mode === 'pressure') {
+      lut = LUTS.pressure;
+      // pressure coefficient (rho - 1) cs^2 / (0.5 U^2), mapped to [-1.5, 1]
+      const q = 1 / (3 * 0.5 * U * U);
+      for (let i = 0; i < N; i++) {
+        if (solid[i]) { buf[i] = solidCol; continue; }
+        const cp = (rho[i] - 1) * q;
+        let t = cp < 0 ? 0.5 + 0.5 * Math.max(-1, cp / 1.5) : 0.5 + 0.5 * Math.min(1, cp);
+        buf[i] = lut[(t * 255) | 0];
+      }
+    } else if (mode === 'vorticity') {
+      lut = LUTS.vorticity;
+      const k = 1 / (0.04 * U * 6); // scale so typical shear layers saturate
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+          const i = y * nx + x;
+          if (solid[i]) { buf[i] = solidCol; continue; }
+          const xl = x > 0 ? i - 1 : i, xr = x < nx - 1 ? i + 1 : i;
+          const yu = y > 0 ? i - nx : i, yd = y < ny - 1 ? i + nx : i;
+          // y grows downwards: physical (counter-clockwise positive) curl = -(dv/dx - du/dy)
+          const w = -((uy[xr] - uy[xl]) - (ux[yd] - ux[yu])) * 0.5;
+          let t = 0.5 + 0.5 * Math.tanh(w * k);
+          buf[i] = lut[(t * 255) | 0];
+        }
+      }
+    } else if (mode === 'temperature') {
+      lut = LUTS.temperature;
+      const k = 255 / this.tempScale;
+      for (let i = 0; i < N; i++) {
+        if (solid[i]) { buf[i] = solidCol; continue; }
+        const t = Math.sqrt(Math.max(0, T[i]) * k * 255); // sqrt: show faint plumes too
+        buf[i] = lut[t > 255 ? 255 : t | 0];
+      }
+    } else if (mode === 'dead') {
+      const speed = avg && avg.speed;
+      const thr = 0.15 * U;
+      for (let i = 0; i < N; i++) {
+        if (solid[i]) { buf[i] = solidCol; continue; }
+        const s = speed ? speed[i] : Math.hypot(ux[i], uy[i]);
+        if (s < thr) {
+          // stagnant: amber, brighter the stiller it is
+          const a = 1 - s / thr;
+          const r = 120 + 135 * a, g = 60 + 120 * a, b = 20 + 20 * a;
+          buf[i] = (255 << 24) | (b << 16) | (g << 8) | r;
+        } else {
+          const v = Math.min(1, s / (1.6 * U));
+          const c = 20 + v * 45;
+          buf[i] = (255 << 24) | ((c + 18) << 16) | ((c + 8) << 8) | c;
+        }
+      }
+    }
+    this.ctx.putImageData(this.img, 0, 0);
+  }
+}
+
+/** Smoke: tracer particles released in streaks from the inlet, drawn with fading trails. */
+export class Smoke {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.max = 6000;
+    this.px = new Float32Array(this.max);
+    this.py = new Float32Array(this.max);
+    this.age = new Float32Array(this.max);
+    this.lane = new Uint8Array(this.max);
+    this.count = 0;
+    this.lanes = 22;
+  }
+
+  clear() {
+    this.count = 0;
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+
+  /** Move particles by `steps` lattice steps worth of velocity and draw them. */
+  update(sim, steps, dpr) {
+    const { nx, ny, ux, uy, solid } = sim;
+    const ctx = this.ctx;
+    const W = this.canvas.width, H = this.canvas.height;
+    const sx = W / nx, sy = H / ny;
+
+    // fade previous frame -> trails
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+
+    // emit: one particle per lane per frame, lanes evenly spread over the height
+    for (let l = 0; l < this.lanes && this.count < this.max; l++) {
+      const k = this.count++;
+      this.px[k] = 1 + Math.random() * 0.5;
+      this.py[k] = ((l + 0.5) / this.lanes) * (ny - 2) + 0.5 + (Math.random() - 0.5) * 0.4;
+      this.age[k] = 0;
+      this.lane[k] = l;
+    }
+
+    const sub = Math.max(1, Math.ceil(steps / 4));
+    const dt = steps / sub;
+    ctx.lineWidth = Math.max(1, 1.1 * dpr);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    let n = this.count;
+    for (let k = 0; k < n; k++) {
+      let x = this.px[k], y = this.py[k];
+      const x0 = x, y0 = y;
+      for (let s = 0; s < sub; s++) {
+        // bilinear velocity sample
+        const xi = Math.min(nx - 2, Math.max(0, x | 0)), yi = Math.min(ny - 2, Math.max(0, y | 0));
+        const ax = x - xi, ay = y - yi;
+        const i = yi * nx + xi;
+        const u = (ux[i] * (1 - ax) + ux[i + 1] * ax) * (1 - ay) + (ux[i + nx] * (1 - ax) + ux[i + nx + 1] * ax) * ay;
+        const v = (uy[i] * (1 - ax) + uy[i + 1] * ax) * (1 - ay) + (uy[i + nx] * (1 - ax) + uy[i + nx + 1] * ax) * ay;
+        x += u * dt;
+        y += v * dt;
+      }
+      this.age[k] += steps;
+      const cell = (y | 0) * nx + (x | 0);
+      const dead = x >= nx - 2 || x < 0 || y < 0 || y >= ny - 0.5 || solid[cell] || this.age[k] > 20000;
+      if (dead) {
+        // swap-remove
+        n--;
+        this.px[k] = this.px[n]; this.py[k] = this.py[n]; this.age[k] = this.age[n]; this.lane[k] = this.lane[n];
+        k--;
+        continue;
+      }
+      this.px[k] = x;
+      this.py[k] = y;
+      ctx.moveTo(x0 * sx, y0 * sy);
+      ctx.lineTo(x * sx + 0.01, y * sy);
+    }
+    this.count = n;
+    ctx.strokeStyle = 'rgba(190, 230, 255, 0.55)';
+    ctx.stroke();
+    ctx.globalCompositeOperation = 'source-over';
+  }
+}

@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AeroSketch 2D: draw a car, watch the air</title>
+  <meta name="description" content="Interactive 2D car aerodynamics sandbox: sketch a car profile and watch a real-time Lattice Boltzmann simulation of airflow, wake, pressure and heat." />
+  <meta name="theme-color" content="#080c13" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23080c13'/%3E%3Cpath d='M4 21c4-7 10-10 18-9 3 0 5 2 6 5v4z' fill='%2339c6f4'/%3E%3Cpath d='M3 10h9M3 14h6' stroke='%23f9b233' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 21c4-7 10-10 18-9 3 0 5 2 6 5v4z" fill="currentColor"/><path d="M3 10h9M3 14h6" stroke="var(--heat)" stroke-width="2" stroke-linecap="round"/></svg>
+      <div>
+        <h1>AeroSketch <span>2D</span></h1>
+        <p class="tagline">Draw a car. Watch the air. Find the heat.</p>
+      </div>
+    </div>
+    <nav class="topnav">
+      <button class="btn ghost" id="btnHow" type="button">How it works &amp; limitations</button>
+      <a class="btn ghost" href="validate.html">Validation</a>
+    </nav>
+  </header>
+
+  <main class="layout">
+    <section class="stage-col">
+      <div class="modebar" role="tablist" aria-label="Visualization mode">
+        <button role="tab" data-mode="smoke" aria-selected="true">Smoke</button>
+        <button role="tab" data-mode="velocity">Velocity</button>
+        <button role="tab" data-mode="pressure">Pressure</button>
+        <button role="tab" data-mode="vorticity">Vorticity</button>
+        <button role="tab" data-mode="temperature">Temperature</button>
+        <button role="tab" data-mode="dead">Dead air</button>
+      </div>
+
+      <div class="stage" id="stage">
+        <canvas id="field" aria-hidden="true"></canvas>
+        <canvas id="smoke" aria-hidden="true"></canvas>
+        <canvas id="ui" aria-label="Simulation view. Draw the car profile here."></canvas>
+        <div class="wind-arrow" aria-hidden="true"><span></span>wind</div>
+        <div class="hud" id="hud"></div>
+        <div class="toast" id="toast" role="status" aria-live="polite"></div>
+      </div>
+
+      <div class="stage-bar">
+        <div class="group tools" role="group" aria-label="Drawing tools">
+          <button class="tool active" data-tool="brush" title="Brush (B)" aria-pressed="true">
+            <svg viewBox="0 0 24 24"><path d="M4 20c3 0 5-2 5-4.5S7.5 12 6 13.5 4 17 4 20zM9 14l10-10 1 1-10 10z"/></svg><span>Brush</span></button>
+          <button class="tool" data-tool="eraser" title="Eraser (E)" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M3 16l9-9 6 6-6 6H7zM12 19h9"/></svg><span>Eraser</span></button>
+          <label class="size" title="Brush size">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>
+            <input type="range" id="brushSize" min="4" max="60" value="18" aria-label="Brush size" />
+          </label>
+          <button class="tool" id="btnUndo" title="Undo (Ctrl+Z)"><svg viewBox="0 0 24 24"><path d="M9 7L4 12l5 5M4 12h11a5 5 0 010 10h-3"/></svg><span>Undo</span></button>
+          <button class="tool" id="btnClear" title="Clear drawing"><svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg><span>Clear</span></button>
+        </div>
+        <div class="group playback" role="group" aria-label="Playback">
+          <button class="tool" id="btnPlay" title="Pause (Space)"><svg viewBox="0 0 24 24" id="icoPlay"><path d="M8 5v14M16 5v14"/></svg><span>Pause</span></button>
+          <button class="tool" id="btnSlow" title="Slow motion" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M10 2h4"/></svg><span>Slow-mo</span></button>
+          <button class="tool" id="btnReset" title="Reset the flow (R)"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v5h5"/></svg><span>Reset flow</span></button>
+        </div>
+      </div>
+
+      <div class="legend" id="legend">
+        <div class="legend-title" id="legendTitle"></div>
+        <div class="legend-bar"><div id="legendGradient"></div></div>
+        <div class="legend-ends"><span id="legendLow"></span><span id="legendHigh"></span></div>
+        <div class="legend-note" id="legendNote"></div>
+      </div>
+
+      <div class="presets">
+        <span class="label">Presets</span>
+        <div class="chips" id="presetChips"></div>
+      </div>
+    </section>
+
+    <aside class="panel-col">
+      <section class="card">
+        <h2>Wind tunnel</h2>
+        <div class="ctrl">
+          <label for="wind">Wind speed <output id="windOut"></output></label>
+          <input type="range" id="wind" min="20" max="100" value="70" />
+        </div>
+        <div class="ctrl">
+          <label for="visc">Turbulence <output id="viscOut"></output></label>
+          <input type="range" id="visc" min="0" max="100" value="70" />
+          <small>Lower air viscosity means a higher Reynolds number, so the flow gets more chaotic.</small>
+        </div>
+        <div class="ctrl row">
+          <span class="lbl">Ground
+            <span class="tip" tabindex="0" aria-describedby="tipGround">?<span role="tooltip" id="tipGround">
+              <b>Moving ground</b> (like an F1 wind tunnel's rolling road): the floor moves at wind speed, exactly as the road does relative to a real car. No boundary layer builds up on the floor.<br /><b>Fixed ground</b>: a plain tunnel floor. A slow layer of air grows along it and starves the underbody of flow, which usually distorts downforce numbers.
+            </span></span>
+          </span>
+          <div class="seg" role="radiogroup" aria-label="Ground">
+            <button role="radio" data-ground="moving" aria-checked="true">Moving</button>
+            <button role="radio" data-ground="fixed" aria-checked="false">Fixed</button>
+          </div>
+        </div>
+        <div class="ctrl row">
+          <span class="lbl">Resolution</span>
+          <div class="seg" role="radiogroup" aria-label="Resolution">
+            <button role="radio" data-res="low" aria-checked="false">Low</button>
+            <button role="radio" data-res="medium" aria-checked="true">Med</button>
+            <button role="radio" data-res="high" aria-checked="false">High</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Heat sources</h2>
+        <div class="ctrl">
+          <label for="heat">Heat output <output id="heatOut"></output></label>
+          <input type="range" id="heat" min="0" max="100" value="60" />
+        </div>
+        <div class="sources" id="sources"></div>
+        <small>Drag the markers on the car to move them. Each source puts its heat into the air next to the body.</small>
+      </section>
+
+      <section class="card metrics" id="metricsCard">
+        <h2>Measurements <span class="settle" id="settle" title="Averages need some time to settle after every change"><i></i><b>settling…</b></span></h2>
+        <div class="kpis">
+          <div class="kpi"><span>Drag index</span><strong id="mDrag">–</strong></div>
+          <div class="kpi"><span id="mLiftLabel">Lift index</span><strong id="mLift">–</strong></div>
+        </div>
+        <dl class="extras">
+          <div><dt>Wake length</dt><dd id="mWake">–</dd></div>
+          <div><dt>Air speed under car</dt><dd id="mUnder">–</dd></div>
+          <div><dt>Heat under car (avg / max)</dt><dd id="mHeatUnder">–</dd></div>
+          <div><dt>Engine air temperature</dt><dd id="mEngine">–</dd></div>
+        </dl>
+        <p class="insight" id="insight">Draw a car or pick a preset to get a reading.</p>
+        <p class="disclaimer">These are <b>relative indices</b> for comparing shapes in this 2D simulation. They are not real-world Cd / Cl values.</p>
+      </section>
+
+      <section class="card">
+        <h2>Compare A / B</h2>
+        <div class="ab-buttons">
+          <button class="btn" id="saveA">Save as A</button>
+          <button class="btn" id="saveB">Save as B</button>
+        </div>
+        <table class="ab" id="abTable">
+          <thead><tr><th></th><th>A</th><th>B</th><th>B vs A</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="ab-load">
+          <button class="btn ghost small" id="loadA" disabled>Load A</button>
+          <button class="btn ghost small" id="loadB" disabled>Load B</button>
+        </div>
+      </section>
+
+      <section class="card" id="challengeCard">
+        <h2>Challenges</h2>
+        <div id="challenges"></div>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="foot">
+    2D Lattice Boltzmann (D2Q9) running live in your browser. Built as an educational portfolio project; read the
+    <button class="linklike" id="btnHow2" type="button">limitations</button>.
+  </footer>
+
+  <dialog id="howDialog" class="modal">
+    <form method="dialog"><button class="close" aria-label="Close">×</button></form>
+    <h2>How it works &amp; limitations</h2>
+    <div class="how">
+      <h3>The method: Lattice Boltzmann</h3>
+      <p>Instead of solving the Navier–Stokes equations directly, the domain is a grid of cells. Each cell holds 9 numbers: how much air is moving in each of 9 directions (still, 4 straight, 4 diagonal). That's the "D2Q9" lattice. Every time step does two things:</p>
+      <ol>
+        <li><b>Stream:</b> each packet of air hops to the neighbouring cell it's heading towards.</li>
+        <li><b>Collide:</b> inside each cell the packets relax towards a local equilibrium (the BGK model). The relaxation speed sets the air's viscosity.</li>
+      </ol>
+      <p>Done over thousands of cells and steps, this recovers real fluid behaviour: boundary layers, separation, wakes and vortex shedding. When a packet hits the car it bounces back, and adding up those bounces gives the force on the car (the "momentum exchange" method). Heat is a separate field: the airflow carries it, it slowly diffuses, and the sources on the car keep adding to it.</p>
+      <h3>Why 2D?</h3>
+      <p>A 3D simulation fast enough to draw on interactively needs a GPU cluster, not a browser tab. 2D runs live and still shows the main ideas: what a blunt tail does to the wake, how a diffuser speeds up the underbody air, where the air goes still.</p>
+      <h3>Why are the numbers "relative"?</h3>
+      <p>The simulated air is much more viscous than real air (Reynolds number in the thousands, versus millions for a real car), and the car is an infinitely wide extrusion of your drawing. So the drag and lift indices are only good for comparing two shapes <em>in this app</em>. They are normalised by frontal height and wind speed so the comparison is fair.</p>
+      <h3>What the model does not capture</h3>
+      <ul>
+        <li><b>3D effects:</b> no air flows around the sides of the car, no wingtip or A-pillar vortices, no crosswind. Real wakes are smaller.</li>
+        <li><b>Real turbulence:</b> at this resolution, small-scale turbulence is approximated by a sub-grid model (Smagorinsky). Boundary layers are only a few cells thick.</li>
+        <li><b>Wheels:</b> the wheels are drawn for reference only. In 2D, a solid wheel touching the road would seal off the underbody completely, so wheels aren't simulated, and neither is their rotation.</li>
+        <li><b>Heat:</b> temperature is a "passive scalar". It doesn't change the air density (no buoyancy), there is no radiation, and the heat that would escape sideways in 3D is modelled as a weak uniform cooling.</li>
+        <li><b>Compressibility:</b> wind speed is capped (lattice Mach &lt; 0.15) to keep the method accurate and stable. You'll see faint pressure waves; they're an artefact of the method.</li>
+        <li><b>Domain size:</b> the tunnel is short and has a ceiling, so a big shape blocks a noticeable fraction of the flow.</li>
+      </ul>
+      <h3>How do I know it works?</h3>
+      <p>The <a href="validate.html">validation page</a> runs the classic textbook test: a cylinder in a stream. At low speed (Re = 20) it produces a steady, symmetric wake with a recirculation bubble of about 0.95 diameters (literature: ~0.93). At Re = 150 it sheds a von Kármán vortex street with a Strouhal number of about 0.20 (literature: 0.18 to 0.21). It also checks that mass is conserved and that no NaN shows up.</p>
+    </div>
+  </dialog>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
