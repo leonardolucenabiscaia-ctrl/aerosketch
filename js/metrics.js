@@ -1,0 +1,228 @@
+// Time-averaged flow statistics, forces (momentum exchange) and derived measurements.
+// No DOM access.
+
+export const AVG_STEPS = 1500; // time constant of the moving averages (lattice steps)
+export const SETTLE_STEPS = 4500; // steps after a change before readings are considered settled
+export const HEAT_REF = 0.35; // temperature that maps to heat index 100
+
+export class FlowStats {
+  constructor(N) {
+    this.avgUx = new Float32Array(N);
+    this.avgUy = new Float32Array(N);
+    this.avgSpeed = new Float32Array(N);
+    this.avgT = new Float32Array(N);
+    this.reset();
+  }
+
+  /** Forget the history (after the shape or the conditions change). Keeps fields as a warm start. */
+  reset() {
+    this.steps = 0;
+    this.fx = 0;
+    this.fy = 0;
+    this.fresh = true;
+  }
+
+  get settle() {
+    return Math.min(1, this.steps / SETTLE_STEPS);
+  }
+
+  update(sim, steps) {
+    if (steps <= 0) return;
+    const { ux, uy, T, N } = sim;
+    // faster averaging right after a change so the picture catches up quickly
+    const tau = this.steps < SETTLE_STEPS * 0.5 ? AVG_STEPS * 0.4 : AVG_STEPS;
+    const a = this.fresh ? 1 : 1 - Math.exp(-steps / tau);
+    const b = 1 - a;
+    const { avgUx, avgUy, avgSpeed, avgT } = this;
+    for (let i = 0; i < N; i++) {
+      const u = ux[i], v = uy[i];
+      avgUx[i] = b * avgUx[i] + a * u;
+      avgUy[i] = b * avgUy[i] + a * v;
+      avgSpeed[i] = b * avgSpeed[i] + a * Math.sqrt(u * u + v * v);
+      avgT[i] = b * avgT[i] + a * T[i];
+    }
+    // forces: average over the steps of this frame, then a moving average
+    const af = this.fresh ? 1 : 1 - Math.exp(-steps / AVG_STEPS);
+    this.fx += af * (sim.fxAvg - this.fx);
+    this.fy += af * (sim.fyAvg - this.fy);
+    this.fresh = false;
+    this.steps += steps;
+  }
+}
+
+/** Bounding box and profiles of the obstacle. */
+export function geometry(mask, nx, ny) {
+  let xmin = nx, xmax = -1, ytop = ny, ybot = -1;
+  const top = new Int32Array(nx).fill(-1); // first solid row from the top in each column
+  const bottom = new Int32Array(nx).fill(-1); // last solid row (lowest point) in each column
+  const rows = new Uint8Array(ny);
+  let cells = 0;
+  for (let y = 0; y < ny; y++)
+    for (let x = 0; x < nx; x++) {
+      if (!mask[y * nx + x]) continue;
+      cells++;
+      if (x < xmin) xmin = x;
+      if (x > xmax) xmax = x;
+      if (y < ytop) ytop = y;
+      if (y > ybot) ybot = y;
+      if (top[x] < 0) top[x] = y;
+      bottom[x] = y;
+      rows[y] = 1;
+    }
+  if (!cells) return null;
+  let frontal = 0;
+  for (let y = 0; y < ny; y++) frontal += rows[y];
+  return {
+    xmin, xmax, ytop, ybot, top, bottom, cells,
+    length: xmax - xmin + 1,
+    height: ny - ytop, // height above the ground (cells)
+    frontal, // projected frontal height (cells), the 2D "frontal area"
+  };
+}
+
+/**
+ * Compute every displayed measurement from the averaged fields.
+ * @param ctx { sim, stats, geo, heatCells: {engine:[i...], ...}, markers (cells), ground }
+ */
+export function measure({ sim, stats, geo, heatCells, ground, heatOn }) {
+  if (!geo) return null;
+  const { nx, ny } = sim;
+  const U = Math.max(sim.uTarget, 1e-4);
+  const q = 0.5 * U * U;
+  const { avgUx, avgT } = stats;
+  const out = {};
+
+  // ----- force indices (normalised by frontal height and dynamic pressure) -----
+  out.drag = stats.fx / (q * geo.frontal);
+  out.lift = -stats.fy / (q * geo.frontal);
+
+  // ----- wake: distance behind the tail where the averaged flow is still strongly slowed -----
+  const measureEnd = nx - sim.sponge - 2;
+  const yHi = Math.max(1, geo.ytop - Math.round(geo.height * 0.5));
+  const yLo = ground === 'fixed' ? ny - 3 : ny - 1; // skip the floor boundary layer on a fixed floor
+  let wakeEnd = geo.xmax;
+  let recircEnd = geo.xmax;
+  let gap = 0;
+  for (let x = geo.xmax + 1; x < measureEnd; x++) {
+    let minU = Infinity;
+    for (let y = yHi; y <= yLo; y++) {
+      const i = y * nx + x;
+      if (sim.solid[i]) continue;
+      if (avgUx[i] < minU) minU = avgUx[i];
+    }
+    if (minU < 0.5 * U) { wakeEnd = x; gap = 0; } else if (++gap > 4) break;
+    if (minU < 0 && recircEnd === x - 1) recircEnd = x;
+  }
+  out.wake = (wakeEnd - geo.xmax) / geo.length;
+  out.wakeCapped = wakeEnd >= measureEnd - 1;
+  out.wakeMax = (measureEnd - geo.xmax) / geo.length;
+  out.recirc = (recircEnd - geo.xmax) / geo.length;
+
+  // ----- underbody vs over-body air speed -----
+  let uUnder = 0, nUnder = 0, uOver = 0, nOver = 0, tSum = 0, tMax = 0;
+  const band = Math.max(3, Math.round(geo.frontal * 0.4));
+  for (let x = geo.xmin; x <= geo.xmax; x++) {
+    if (geo.top[x] < 0) continue;
+    for (let y = geo.bottom[x] + 1; y < ny; y++) {
+      const i = y * nx + x;
+      if (sim.solid[i]) break;
+      uUnder += avgUx[i]; nUnder++;
+      tSum += avgT[i];
+      if (avgT[i] > tMax) tMax = avgT[i];
+    }
+    for (let y = geo.top[x] - 1; y >= Math.max(0, geo.top[x] - band); y--) {
+      const i = y * nx + x;
+      if (sim.solid[i]) break;
+      uOver += avgUx[i]; nOver++;
+    }
+  }
+  out.underGap = nUnder > 0;
+  out.uUnder = nUnder ? uUnder / nUnder / U : 0; // fraction of wind speed
+  out.uOver = nOver ? uOver / nOver / U : 0;
+  out.heatUnderAvg = nUnder ? (tSum / nUnder / HEAT_REF) * 100 : 0;
+  out.heatUnderMax = (tMax / HEAT_REF) * 100;
+
+  // ----- air temperature around each heat source -----
+  out.sourceHeat = {};
+  for (const [k, cells] of Object.entries(heatCells || {})) {
+    if (!cells || !cells.length) continue;
+    let s = 0;
+    for (const i of cells) s += avgT[i];
+    out.sourceHeat[k] = (s / cells.length / HEAT_REF) * 100;
+  }
+
+  // ----- separation point on the upper surface -----
+  // highest point of the roof, then look downstream for reversed / stalled flow next to the skin
+  let peakX = geo.xmin;
+  for (let x = geo.xmin; x <= geo.xmax; x++) if (geo.top[x] >= 0 && geo.top[x] <= geo.top[peakX]) peakX = x;
+  // start a bit ahead of the peak: blunt fronts separate at the leading edge
+  let sepX = -1;
+  for (let x = geo.xmin + 1; x <= geo.xmax; x++) {
+    const t = geo.top[x];
+    if (t < 1) continue;
+    const i1 = (t - 1) * nx + x, i2 = (t - 2) * nx + x;
+    if (avgUx[i1] < 0.05 * U && (t < 2 || avgUx[i2] < 0.25 * U)) { sepX = x; break; }
+  }
+  out.separation = sepX < 0 ? null : (sepX - geo.xmin) / geo.length;
+  out.peak = (peakX - geo.xmin) / geo.length;
+
+  // ----- hottest air (for the insight) -----
+  if (heatOn) {
+    let hi = -1, hv = 0;
+    for (let i = 0; i < sim.N; i++) if (!sim.solid[i] && avgT[i] > hv) { hv = avgT[i]; hi = i; }
+    out.hot = hi >= 0 ? { x: hi % nx, y: (hi / nx) | 0, value: (hv / HEAT_REF) * 100 } : null;
+  }
+  return out;
+}
+
+const pct = (v) => `${Math.round(Math.abs(v) * 100)}%`;
+
+/** 2-3 plain-language sentences. Only claims what is clearly visible in the numbers. */
+export function insight(m, geo, markers, nx, ny) {
+  if (!m) return 'Draw a car or pick a preset to get a reading.';
+  const s = [];
+
+  // 1. separation and wake
+  let where = null;
+  if (m.separation !== null) {
+    const f = m.separation;
+    where = f < 0.12 ? 'right at the nose' : f < 0.35 ? 'over the bonnet' : f < 0.6 ? 'at the roof' : f < 0.88 ? 'at the rear window' : 'at the tail';
+  }
+  const wakeTxt = m.wakeCapped
+    ? `a wake that reaches past the end of the measured zone (more than ${m.wakeMax.toFixed(1)} car lengths)`
+    : m.wake < 0.15 ? 'only a very short wake' : `a wake about ${m.wake.toFixed(1)} car lengths long`;
+  if (where) s.push(`The flow separates ${where}, creating ${wakeTxt}.`);
+  else s.push(`The flow stays attached all the way to the tail, leaving ${wakeTxt}.`);
+
+  // 2. underbody vs over-body
+  if (!m.underGap) {
+    s.push('The car touches the ground, so no air passes underneath.');
+  } else if (m.uOver > 0.05) {
+    const r = m.uUnder / m.uOver - 1;
+    if (Math.abs(r) < 0.1) s.push('Air speed under the car and over it is about the same (the difference is marginal).');
+    else if (r < 0) s.push(`Air under the car is ${pct(r)} slower than above it.`);
+    else s.push(`Air under the car is ${pct(r)} faster than above it${m.lift < -0.05 ? ', which helps pull the car down (ground effect)' : ''}.`);
+  }
+
+  // 3. heat
+  if (m.hot && m.hot.value > 15) {
+    const h = m.hot;
+    const near = (k) => markers[k] && Math.hypot(markers[k].x - h.x, markers[k].y - h.y);
+    let place;
+    if (h.x > geo.xmax + 2) place = 'in the wake behind the car';
+    else if (h.x < geo.xmin - 2) place = 'in front of the car';
+    else if (geo.bottom[h.x] >= 0 && h.y > geo.bottom[h.x]) {
+      const fb = markers.frontBrake, rb = markers.rearBrake;
+      if (fb && rb && h.x > fb.x && h.x < (fb.x + rb.x) / 2) place = 'under the car, behind the front wheel';
+      else if (rb && h.x >= rb.x) place = 'under the car, behind the rear wheel';
+      else place = 'under the car';
+    } else {
+      const list = ['engine', 'frontBrake', 'rearBrake', 'exhaust'].filter((k) => markers[k]).sort((a, b) => near(a) - near(b));
+      const names = { engine: 'the engine', frontBrake: 'the front brake', rearBrake: 'the rear brake', exhaust: 'the exhaust' };
+      place = list.length ? `next to ${names[list[0]]}` : 'near the body';
+    }
+    const dead = m.hotStagnant ? ', where the air barely moves' : '';
+    s.push(`Heat builds up ${place}${dead}.`);
+  }
+  return s.join(' ');
+}

@@ -37,7 +37,7 @@ export const LEGENDS = {
   pressure: { title: 'Relative pressure', low: 'suction', high: 'stagnation', note: 'Blue = low pressure, red = high pressure' },
   vorticity: { title: 'Vorticity', low: 'clockwise', high: 'counter-clockwise', note: 'Local spin of the air: shows vortices and the wake' },
   temperature: { title: 'Temperature', low: 'ambient', high: 'hot', note: 'Heat carried by the air (relative units)' },
-  dead: { title: 'Dead air', low: 'moving', high: 'stagnant', note: 'Air slower than 15% of the wind (time-averaged): heat gets trapped here' },
+  dead: { title: 'Dead air', low: 'moving', high: 'stagnant', note: 'Time-averaged air speed below 30% of the wind fades to amber. Heat gets trapped here.' },
 };
 
 export class FieldRenderer {
@@ -79,17 +79,23 @@ export class FieldRenderer {
       }
     } else if (mode === 'pressure') {
       lut = LUTS.pressure;
-      // pressure coefficient (rho - 1) cs^2 / (0.5 U^2), mapped to [-1.5, 1]
+      // pressure coefficient Cp = (p - p_inf) / (0.5 U^2), p = rho cs^2, mapped to [-1.5, 1].
+      // p_inf: undisturbed upstream pressure (top of the column next to the inlet), smoothed in time.
+      let ref = 0, cnt = 0;
+      for (let y = 1; y < Math.floor(ny * 0.4); y++) { ref += rho[y * nx + 2]; cnt++; }
+      ref /= cnt;
+      this.pRef = this.pRef ? this.pRef + (ref - this.pRef) * 0.1 : ref;
+      const rref = this.pRef;
       const q = 1 / (3 * 0.5 * U * U);
       for (let i = 0; i < N; i++) {
         if (solid[i]) { buf[i] = solidCol; continue; }
-        const cp = (rho[i] - 1) * q;
+        const cp = (rho[i] - rref) * q;
         let t = cp < 0 ? 0.5 + 0.5 * Math.max(-1, cp / 1.5) : 0.5 + 0.5 * Math.min(1, cp);
         buf[i] = lut[(t * 255) | 0];
       }
     } else if (mode === 'vorticity') {
       lut = LUTS.vorticity;
-      const k = 1 / (0.04 * U * 6); // scale so typical shear layers saturate
+      const k = 1 / (0.07 * U); // shear layers saturate, the far wake stays visible
       for (let y = 0; y < ny; y++) {
         for (let x = 0; x < nx; x++) {
           const i = y * nx + x;
@@ -111,20 +117,22 @@ export class FieldRenderer {
         buf[i] = lut[t > 255 ? 255 : t | 0];
       }
     } else if (mode === 'dead') {
+      // time-averaged speed: amber where the air is (nearly) still, dim blue where it moves.
+      // The single cell layer touching a wall is skipped: it is always ~0 (no-slip) and carries no information.
       const speed = avg && avg.speed;
-      const thr = 0.15 * U;
-      for (let i = 0; i < N; i++) {
-        if (solid[i]) { buf[i] = solidCol; continue; }
-        const s = speed ? speed[i] : Math.hypot(ux[i], uy[i]);
-        if (s < thr) {
-          // stagnant: amber, brighter the stiller it is
-          const a = 1 - s / thr;
-          const r = 120 + 135 * a, g = 60 + 120 * a, b = 20 + 20 * a;
-          buf[i] = (255 << 24) | (b << 16) | (g << 8) | r;
-        } else {
-          const v = Math.min(1, s / (1.6 * U));
-          const c = 20 + v * 45;
-          buf[i] = (255 << 24) | ((c + 18) << 16) | ((c + 8) << 8) | c;
+      const hi = 0.3 * U, lo = 0.05 * U;
+      for (let y = 0; y < ny; y++) {
+        for (let x = 0; x < nx; x++) {
+          const i = y * nx + x;
+          if (solid[i]) { buf[i] = solidCol; continue; }
+          const s = speed ? speed[i] : Math.hypot(ux[i], uy[i]);
+          const wall = (x > 0 && solid[i - 1]) || (x < nx - 1 && solid[i + 1]) || (y > 0 && solid[i - nx]) || (y < ny - 1 && solid[i + nx]);
+          let t = wall ? 0 : Math.min(1, Math.max(0, (hi - s) / (hi - lo)));
+          t = t * t * (3 - 2 * t);
+          const v = Math.min(1, s / (1.4 * U));
+          const br = 12 + v * 38, bg = 20 + v * 46, bb = 34 + v * 62;
+          const r = br + (255 - br) * t, g = bg + (168 - bg) * t, b = bb + (48 - bb) * t;
+          buf[i] = (255 << 24) | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
         }
       }
     }
@@ -157,17 +165,19 @@ export class Smoke {
   }
 
   /** Move particles by `steps` lattice steps worth of velocity and draw them. */
-  update(sim, steps, dpr) {
+  update(sim, steps, dpr, draw = true) {
     const { nx, ny, ux, uy, solid } = sim;
     const ctx = this.ctx;
     const W = this.canvas.width, H = this.canvas.height;
     const sx = W / nx, sy = H / ny;
 
     // fade previous frame -> trails
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.fillStyle = 'rgba(0,0,0,0.16)';
-    ctx.fillRect(0, 0, W, H);
-    ctx.globalCompositeOperation = 'lighter';
+    if (draw) {
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = 'rgba(0,0,0,0.16)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = 'lighter';
+    }
 
     // emit: one particle per lane per frame, lanes evenly spread over the height
     this.frame++;
@@ -214,11 +224,14 @@ export class Smoke {
       }
       this.px[k] = x;
       this.py[k] = y;
-      const pa = paths[this.phase[k]];
-      pa.moveTo(x0 * sx, y0 * sy);
-      pa.lineTo(x * sx + 0.01, y * sy);
+      if (draw) {
+        const pa = paths[this.phase[k]];
+        pa.moveTo(x0 * sx, y0 * sy);
+        pa.lineTo(x * sx + 0.01, y * sy);
+      }
     }
     this.count = n;
+    if (!draw) return;
     ctx.strokeStyle = 'rgba(200, 236, 255, 0.62)';
     ctx.stroke(paths[0]);
     ctx.strokeStyle = 'rgba(120, 190, 235, 0.32)';

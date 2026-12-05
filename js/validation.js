@@ -145,7 +145,7 @@ export async function testMassAndNaN(onProgress) {
 /** A closed box (all walls) must conserve mass to round-off: checks the streaming/bounce-back core. */
 export async function testClosedBoxConservation() {
   const nx = 96, ny = 64;
-  const sim = new LBM(nx, ny, { u: 0, tau: 0.6, smagorinsky: 0, ground: 'fixed', heat: false });
+  const sim = new LBM(nx, ny, { u: 0, tau: 0.6, smagorinsky: 0, ground: 'fixed', heat: false, absorb: 0 });
   const m = new Uint8Array(nx * ny);
   for (let y = 0; y < ny; y++) {
     m[y * nx + 1] = 1; // walls just inside inlet/outlet columns

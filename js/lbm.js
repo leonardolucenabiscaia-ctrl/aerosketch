@@ -20,7 +20,15 @@ const OPP = [0, 3, 4, 1, 2, 7, 8, 5, 6];
 const MIRY = [0, 1, 4, 3, 2, 8, 7, 6, 5]; // reflect the vertical component
 
 export const MAX_U = 0.085; // lattice Mach = u / cs = 0.085 * sqrt(3) ~ 0.147
-export const MIN_TAU = 0.505;
+export const MIN_TAU = 0.5015;
+// Stability rule: the "cell Reynolds number" U / nu must stay below this value.
+// Stress-tested with a sharp brick at max wind for 30k steps (see README).
+export const MAX_CELL_RE = 35;
+
+/** Lowest safe viscosity for a given wind speed. */
+export function minViscosity(u) {
+  return Math.max((MIN_TAU - 0.5) / 3, u / MAX_CELL_RE);
+}
 
 export function equilibrium(r, u, v, out) {
   const usq = 1.5 * (u * u + v * v);
@@ -56,6 +64,9 @@ export class LBM {
     this.kappa = opts.kappa ?? 0.02; // heat diffusivity (lattice units)
     this.cooling = opts.cooling ?? 0.0006; // heat loss to the (missing) third dimension per step
     this.heatEnabled = opts.heat ?? true;
+    this.inletRho = opts.inletRho ?? 'fixed';
+    this.absorb = opts.absorb ?? 0.08; // max relaxation strength of the absorbing layers
+    this.inletLayer = opts.inletLayer ?? Math.round(nx * 0.03);
 
     this.time = 0;
     this.fx = 0; // force on the body during the last step (lattice units)
@@ -198,6 +209,9 @@ export class LBM {
     const spongeStart = nx - this.sponge;
     const N2 = 2 * N, N3 = 3 * N, N4 = 4 * N, N5 = 5 * N, N6 = 6 * N, N7 = 7 * N, N8 = 8 * N;
     const w0 = 4 / 9, w1 = 1 / 9, w5 = 1 / 36;
+    const absorb = this.absorb;
+    const inLayer = this.inletLayer;
+    const feqIn = equilibrium(1, this.uIn, 0, (this._feqIn = this._feqIn || new Float64Array(9)));
     this._bfx = 0;
     this._bfy = 0;
     let ok = true;
@@ -263,20 +277,40 @@ export class LBM {
           const Q = Math.sqrt(pxx * pxx + pyy * pyy + 2 * pxy * pxy);
           tau = 0.5 * (tau0 + Math.sqrt(tau0 * tau0 + (cs2x * Q) * inv));
         }
+        let sig = 0;
         if (x > spongeStart) {
           const s = (x - spongeStart) / this.sponge;
           tau += s * s * 0.6;
+          sig = absorb * s * s;
+        } else if (x < inLayer) {
+          const s = 1 - x / inLayer;
+          sig = absorb * s * s;
         }
         const om = 1 / tau;
-        g[i] = f0 + om * (e0 - f0);
-        g[N + i] = f1 + om * (e1 - f1);
-        g[N2 + i] = f2 + om * (e2 - f2);
-        g[N3 + i] = f3 + om * (e3 - f3);
-        g[N4 + i] = f4 + om * (e4 - f4);
-        g[N5 + i] = f5 + om * (e5 - f5);
-        g[N6 + i] = f6 + om * (e6 - f6);
-        g[N7 + i] = f7 + om * (e7 - f7);
-        g[N8 + i] = f8 + om * (e8 - f8);
+        if (sig === 0) {
+          g[i] = f0 + om * (e0 - f0);
+          g[N + i] = f1 + om * (e1 - f1);
+          g[N2 + i] = f2 + om * (e2 - f2);
+          g[N3 + i] = f3 + om * (e3 - f3);
+          g[N4 + i] = f4 + om * (e4 - f4);
+          g[N5 + i] = f5 + om * (e5 - f5);
+          g[N6 + i] = f6 + om * (e6 - f6);
+          g[N7 + i] = f7 + om * (e7 - f7);
+          g[N8 + i] = f8 + om * (e8 - f8);
+        } else {
+          // absorbing layer: also relax towards the undisturbed free stream (rho = 1, u = uIn)
+          const t = feqIn;
+          let p;
+          p = f0 + om * (e0 - f0); g[i] = p - sig * (p - t[0]);
+          p = f1 + om * (e1 - f1); g[N + i] = p - sig * (p - t[1]);
+          p = f2 + om * (e2 - f2); g[N2 + i] = p - sig * (p - t[2]);
+          p = f3 + om * (e3 - f3); g[N3 + i] = p - sig * (p - t[3]);
+          p = f4 + om * (e4 - f4); g[N4 + i] = p - sig * (p - t[4]);
+          p = f5 + om * (e5 - f5); g[N5 + i] = p - sig * (p - t[5]);
+          p = f6 + om * (e6 - f6); g[N6 + i] = p - sig * (p - t[6]);
+          p = f7 + om * (e7 - f7); g[N7 + i] = p - sig * (p - t[7]);
+          p = f8 + om * (e8 - f8); g[N8 + i] = p - sig * (p - t[8]);
+        }
       }
     }
 
@@ -287,9 +321,11 @@ export class LBM {
     const feq = this._feq;
     for (let y = 0; y < ny; y++) {
       const i = y * nx;
-      equilibrium(1, uIn, 0, feq);
+      // density: 1 (fixed) or extrapolated from the first interior cell (lets pressure waves leave)
+      const rIn = this.inletRho === 'fixed' ? 1 : rho[i + 1];
+      equilibrium(rIn, uIn, 0, feq);
       for (let q = 0; q < 9; q++) g[q * N + i] = feq[q];
-      rho[i] = 1;
+      rho[i] = rIn;
       ux[i] = uIn;
       uy[i] = 0;
       const o = i + nx - 1;
@@ -356,6 +392,46 @@ export class LBM {
     }
     this.T = T2;
     this.T2 = T;
+  }
+
+  /**
+   * Heat sources. Each source {x, y, power} (cell coordinates, power per step) injects heat into
+   * the fluid cells closest to it: if the point sits inside the body, the heat goes into the air
+   * touching the nearest bit of skin (conduction through the body is not modelled).
+   */
+  setHeatSources(list) {
+    const { nx, ny, solid, heatSrc } = this;
+    heatSrc.fill(0);
+    const touched = {}; // key -> fluid cells that receive this source's heat
+    for (const s of list) {
+      const cx = Math.round(s.x), cy = Math.round(s.y);
+      // find the distance to the nearest fluid cell (search in growing squares)
+      let dmin = Infinity;
+      for (let r = 0; r < 40 && dmin === Infinity; r++) {
+        for (let y = cy - r; y <= cy + r; y++)
+          for (let x = cx - r; x <= cx + r; x++) {
+            if (x < 1 || x >= nx - 1 || y < 0 || y >= ny) continue;
+            if (!solid[y * nx + x]) dmin = Math.min(dmin, Math.hypot(x - cx, y - cy));
+          }
+      }
+      if (dmin === Infinity) continue;
+      const R = dmin + 2.5;
+      const cells = [];
+      let wsum = 0;
+      for (let y = Math.floor(cy - R); y <= Math.ceil(cy + R); y++)
+        for (let x = Math.floor(cx - R); x <= Math.ceil(cx + R); x++) {
+          if (x < 1 || x >= nx - 1 || y < 0 || y >= ny) continue;
+          const i = y * nx + x;
+          const d = Math.hypot(x - cx, y - cy);
+          if (solid[i] || d > R) continue;
+          const w = Math.exp(-((d - dmin) ** 2) / 2);
+          cells.push([i, w]);
+          wsum += w;
+        }
+      for (const [i, w] of cells) heatSrc[i] += (Math.max(0, s.power) * w) / wsum;
+      if (s.key) touched[s.key] = cells.map((c) => c[0]);
+    }
+    return touched;
   }
 
   /** Total mass of fluid cells (for conservation checks). */

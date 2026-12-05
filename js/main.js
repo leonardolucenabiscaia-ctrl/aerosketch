@@ -1,7 +1,8 @@
 // App wiring: simulation loop, UI, modes.
-import { LBM, MAX_U } from './lbm.js';
+import { LBM, MAX_U, minViscosity } from './lbm.js';
 import { FieldRenderer, Smoke, PALETTES, LEGENDS } from './render.js';
-import { Sketch } from './draw.js';
+import { Sketch, MARKERS } from './draw.js';
+import { FlowStats, HEAT_REF } from './metrics.js';
 import { PRESETS, presetIcon } from './presets.js';
 
 const RES = { low: [192, 96], medium: [256, 128], high: [384, 192] };
@@ -15,8 +16,15 @@ const state = {
   stepsPerFrame: 6,
   budgetMs: 9,
   shapeDirty: true,
+  heatDirty: true,
   groundShift: 0,
 };
+
+// heat output of each source relative to the engine
+const SOURCE_POWER = { engine: 1, frontBrake: 0.6, rearBrake: 0.45, exhaust: 0.8 };
+const P_MAX = 0.035; // engine heat per step at 100% output (lattice units)
+let stats;
+let heatCells = {};
 
 const stage = $('#stage');
 const fieldCanvas = $('#field');
@@ -27,23 +35,33 @@ const smoke = new Smoke(smokeCanvas);
 let sim;
 const sketch = new Sketch(uiCanvas, {
   onShape: () => { state.shapeDirty = true; },
-  onMarkers: () => {},
+  onMarkers: () => { state.heatDirty = true; },
 });
 
 function windFromSlider() {
   return (MAX_U * +$('#wind').value) / 100;
 }
+const NU_MAX = 0.06;
 function tauFromSlider() {
-  // 0 -> very viscous (tau 0.80), 100 -> nearly inviscid (tau 0.503)
+  // logarithmic in viscosity: 0 -> syrupy (nu = 0.06), 100 -> the lowest viscosity that is
+  // still stable at the current wind speed (cell Reynolds number cap, see lbm.js)
   const t = +$('#visc').value / 100;
-  return 0.8 - (0.8 - 0.503) * Math.pow(t, 0.6);
+  const nuMin = minViscosity(windFromSlider());
+  const nu = nuMin * Math.pow(NU_MAX / nuMin, 1 - t);
+  return 3 * nu + 0.5;
+}
+function reynolds() {
+  return (windFromSlider() * sim.nx * 0.28) / ((tauFromSlider() - 0.5) / 3);
 }
 
 function createSim() {
   const [nx, ny] = RES[state.res];
   sim = new LBM(nx, ny, { u: windFromSlider(), tau: tauFromSlider() });
   sim.ground = state.ground || 'moving';
+  stats = new FlowStats(sim.N);
   renderer.resize(nx, ny);
+  renderer.tempScale = HEAT_REF;
+  state.heatDirty = true;
   state.shapeDirty = true;
   smoke.clear();
 }
@@ -78,7 +96,7 @@ function setLegend(mode) {
   $('#legendLow').textContent = L.low;
   $('#legendHigh').textContent = L.high;
   $('#legendNote').textContent = L.note;
-  const pal = mode === 'dead' ? ['#2a3a50', '#f0b030'] : PALETTES[mode === 'smoke' ? 'velocity' : mode];
+  const pal = mode === 'dead' ? ['#22344f', '#1a2840', '#ffa830'] : PALETTES[mode === 'smoke' ? 'velocity' : mode];
   $('#legendGradient').style.background = mode === 'smoke'
     ? 'linear-gradient(90deg,#0a1322,#bfe6ff)'
     : `linear-gradient(90deg,${pal.join(',')})`;
@@ -103,6 +121,12 @@ function frame(now) {
   if (state.shapeDirty) {
     sim.setSolid(sketch.getMask(sim.nx, sim.ny));
     state.shapeDirty = false;
+    state.heatDirty = true;
+    stats.reset();
+  }
+  if (state.heatDirty) {
+    updateHeatSources();
+    state.heatDirty = false;
   }
   let steps = 0;
   if (!state.paused) {
@@ -114,6 +138,8 @@ function frame(now) {
       toast('The flow became unstable and was reset. Try a little less wind or turbulence.', true, 5000);
       sim.reset();
       smoke.clear();
+      stats.reset();
+      stats.fresh = true;
     }
     // adapt the number of steps to the time budget
     if (!state.slow) {
@@ -122,26 +148,58 @@ function frame(now) {
       state.stepsPerFrame += Math.sign(target - state.stepsPerFrame);
     }
     stepsCounter += steps;
+    stats.update(sim, steps);
   }
-  renderer.draw(sim, state.mode);
-  if (state.mode === 'smoke') smoke.update(sim, state.paused ? 0 : steps, state.dpr);
+  renderer.draw(sim, state.mode, { speed: stats.avgSpeed });
+  smoke.update(sim, state.paused ? 0 : steps, state.dpr, state.mode === 'smoke');
   drawUi(steps);
 
   if (now - rateT > 1000) {
     stepsRate = (stepsCounter * 1000) / (now - rateT);
     stepsCounter = 0;
     rateT = now;
-    const re = (sim.uIn * sim.nx * 0.26) / sim.nu; // based on car length
-    $('#hud').textContent = `${sim.nx}×${sim.ny}  ${Math.round(stepsRate)} steps/s\nRe ≈ ${Math.round(re).toLocaleString('en')}`;
+    $('#hud').textContent = `${sim.nx}×${sim.ny} · ${Math.round(stepsRate)} steps/s`;
   }
   lastFrame = now;
 }
+
+// ---------------- heat ----------------
+function updateHeatSources() {
+  const k = (+$('#heat').value / 100) * P_MAX;
+  const list = [];
+  for (const [key, m] of Object.entries(sketch.markers)) {
+    if (!m.on) continue;
+    list.push({ key, x: m.x * sim.nx, y: m.y * sim.ny, power: k * SOURCE_POWER[key] });
+  }
+  heatCells = sim.setHeatSources(list);
+}
+
+function buildSourceToggles() {
+  const box = $('#sources');
+  box.innerHTML = '';
+  for (const [key, info] of Object.entries(MARKERS)) {
+    const l = document.createElement('label');
+    l.className = 'src';
+    l.innerHTML = `<input type="checkbox" ${sketch.markers[key].on ? 'checked' : ''}/><i style="background:${info.color}"></i>${info.label}`;
+    l.querySelector('input').addEventListener('change', (e) => {
+      sketch.markers[key].on = e.target.checked;
+      state.heatDirty = true;
+      stats.reset();
+    });
+    box.appendChild(l);
+  }
+}
+$('#heat').addEventListener('input', () => {
+  $('#heatOut').textContent = `${$('#heat').value}%`;
+  state.heatDirty = true;
+  stats.reset();
+});
 
 // ---------------- UI wiring ----------------
 function setMode(mode) {
   state.mode = mode;
   document.querySelectorAll('.modebar button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.mode === mode)));
-  smoke.clear();
+  smokeCanvas.getContext('2d').clearRect(0, 0, smokeCanvas.width, smokeCanvas.height);
   smokeCanvas.style.display = mode === 'smoke' ? '' : 'none';
   setLegend(mode);
 }
@@ -149,11 +207,11 @@ document.querySelectorAll('.modebar button').forEach((b) => b.addEventListener('
 
 function updateWindLabels() {
   const u = windFromSlider();
-  $('#windOut').textContent = `Ma ${(u * Math.sqrt(3)).toFixed(3)}`;
-  $('#viscOut').textContent = `ν ${((tauFromSlider() - 0.5) / 3).toFixed(4)}`;
+  $('#windOut').textContent = `${$('#wind').value}% · Ma ${(u * Math.sqrt(3)).toFixed(2)}`;
+  $('#viscOut').textContent = `Re ≈ ${Math.round(reynolds()).toLocaleString('en')}`;
 }
-$('#wind').addEventListener('input', () => { sim.setWind(windFromSlider()); updateWindLabels(); });
-$('#visc').addEventListener('input', () => { sim.setTau(tauFromSlider()); updateWindLabels(); });
+$('#wind').addEventListener('input', () => { sim.setWind(windFromSlider()); sim.setTau(tauFromSlider()); updateWindLabels(); stats.reset(); });
+$('#visc').addEventListener('input', () => { sim.setTau(tauFromSlider()); updateWindLabels(); stats.reset(); });
 
 $('#btnPlay').addEventListener('click', () => {
   state.paused = !state.paused;
@@ -164,12 +222,13 @@ $('#btnSlow').addEventListener('click', (e) => {
   state.slow = !state.slow;
   e.currentTarget.setAttribute('aria-pressed', String(state.slow));
 });
-$('#btnReset').addEventListener('click', () => { sim.reset(); smoke.clear(); });
+$('#btnReset').addEventListener('click', () => { sim.reset(); smoke.clear(); stats.reset(); stats.fresh = true; });
 
 // ground & resolution
 document.querySelectorAll('[data-ground]').forEach((b) => b.addEventListener('click', () => {
   state.ground = b.dataset.ground;
   sim.ground = state.ground;
+  stats.reset();
   document.querySelectorAll('[data-ground]').forEach((o) => o.setAttribute('aria-checked', String(o === b)));
   toast(state.ground === 'moving' ? 'Moving ground: the floor runs at wind speed, like a rolling road.' : 'Fixed ground: a boundary layer will grow along the floor.');
 }));
@@ -221,6 +280,8 @@ window.addEventListener('resize', resizeCanvases);
 
 createSim();
 sketch.loadPreset(PRESETS[0], { snapshot: false });
+buildSourceToggles();
+$('#heatOut').textContent = `${$('#heat').value}%`;
 updateWindLabels();
 setMode('smoke');
 requestAnimationFrame(frame);
