@@ -1,7 +1,8 @@
 // App wiring: simulation loop, UI, modes.
 import { LBM, MAX_U } from './lbm.js';
 import { FieldRenderer, Smoke, PALETTES, LEGENDS } from './render.js';
-import { cylinderMask } from './validation.js';
+import { Sketch } from './draw.js';
+import { PRESETS, presetIcon } from './presets.js';
 
 const RES = { low: [192, 96], medium: [256, 128], high: [384, 192] };
 
@@ -13,6 +14,8 @@ const state = {
   slow: false,
   stepsPerFrame: 6,
   budgetMs: 9,
+  shapeDirty: true,
+  groundShift: 0,
 };
 
 const stage = $('#stage');
@@ -22,6 +25,10 @@ const uiCanvas = $('#ui');
 const renderer = new FieldRenderer(fieldCanvas);
 const smoke = new Smoke(smokeCanvas);
 let sim;
+const sketch = new Sketch(uiCanvas, {
+  onShape: () => { state.shapeDirty = true; },
+  onMarkers: () => {},
+});
 
 function windFromSlider() {
   return (MAX_U * +$('#wind').value) / 100;
@@ -35,9 +42,9 @@ function tauFromSlider() {
 function createSim() {
   const [nx, ny] = RES[state.res];
   sim = new LBM(nx, ny, { u: windFromSlider(), tau: tauFromSlider() });
+  sim.ground = state.ground || 'moving';
   renderer.resize(nx, ny);
-  const r = ny * 0.09;
-  sim.setSolid(cylinderMask(nx, ny, nx * 0.25, ny * 0.5, r));
+  state.shapeDirty = true;
   smoke.clear();
 }
 
@@ -54,16 +61,15 @@ function resizeCanvases() {
   state.dpr = dpr;
 }
 
-function drawUi() {
+function drawUi(steps) {
   const ctx = uiCanvas.getContext('2d');
   const { width: W, height: H } = uiCanvas;
-  ctx.clearRect(0, 0, W, H);
-  // stage (a): draw the obstacle straight from the mask
-  const { nx, ny, solid } = sim;
-  ctx.fillStyle = '#d9e2ee';
-  const sx = W / nx, sy = H / ny;
-  for (let y = 0; y < ny; y++)
-    for (let x = 0; x < nx; x++) if (solid[y * nx + x]) ctx.fillRect(x * sx, y * sy, sx + 0.5, sy + 0.5);
+  state.groundShift = (state.groundShift + sim.uIn * steps * (W / sim.nx)) % 1e6;
+  sketch.render(ctx, W, H, {
+    groundShift: state.groundShift,
+    movingGround: sim.ground === 'moving',
+    dpr: state.dpr,
+  });
 }
 
 function setLegend(mode) {
@@ -94,6 +100,10 @@ let stepsCounter = 0, stepsRate = 0, rateT = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
   resizeCanvases();
+  if (state.shapeDirty) {
+    sim.setSolid(sketch.getMask(sim.nx, sim.ny));
+    state.shapeDirty = false;
+  }
   let steps = 0;
   if (!state.paused) {
     steps = state.slow ? 1 : state.stepsPerFrame;
@@ -115,13 +125,13 @@ function frame(now) {
   }
   renderer.draw(sim, state.mode);
   if (state.mode === 'smoke') smoke.update(sim, state.paused ? 0 : steps, state.dpr);
-  drawUi();
+  drawUi(steps);
 
   if (now - rateT > 1000) {
     stepsRate = (stepsCounter * 1000) / (now - rateT);
     stepsCounter = 0;
     rateT = now;
-    const re = (sim.uIn * sim.ny * 0.2) / sim.nu;
+    const re = (sim.uIn * sim.nx * 0.26) / sim.nu; // based on car length
     $('#hud').textContent = `${sim.nx}×${sim.ny}  ${Math.round(stepsRate)} steps/s\nRe ≈ ${Math.round(re).toLocaleString('en')}`;
   }
   lastFrame = now;
@@ -156,9 +166,61 @@ $('#btnSlow').addEventListener('click', (e) => {
 });
 $('#btnReset').addEventListener('click', () => { sim.reset(); smoke.clear(); });
 
+// ground & resolution
+document.querySelectorAll('[data-ground]').forEach((b) => b.addEventListener('click', () => {
+  state.ground = b.dataset.ground;
+  sim.ground = state.ground;
+  document.querySelectorAll('[data-ground]').forEach((o) => o.setAttribute('aria-checked', String(o === b)));
+  toast(state.ground === 'moving' ? 'Moving ground: the floor runs at wind speed, like a rolling road.' : 'Fixed ground: a boundary layer will grow along the floor.');
+}));
+document.querySelectorAll('[data-res]').forEach((b) => b.addEventListener('click', () => {
+  if (state.res === b.dataset.res) return;
+  state.res = b.dataset.res;
+  document.querySelectorAll('[data-res]').forEach((o) => o.setAttribute('aria-checked', String(o === b)));
+  createSim();
+  state.stepsPerFrame = 4;
+}));
+
+// drawing tools
+function setTool(t) {
+  sketch.setTool(t);
+  document.querySelectorAll('[data-tool]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tool === t);
+    b.setAttribute('aria-pressed', String(b.dataset.tool === t));
+  });
+}
+document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+$('#brushSize').addEventListener('input', (e) => sketch.setSize(+e.target.value));
+$('#btnUndo').addEventListener('click', () => { if (!sketch.undo()) toast('Nothing to undo'); });
+$('#btnClear').addEventListener('click', () => sketch.clear());
+
+// presets
+for (const p of PRESETS) {
+  const b = document.createElement('button');
+  b.className = 'chip';
+  b.innerHTML = presetIcon(p) + `<span>${p.name}</span>`;
+  b.addEventListener('click', () => loadPreset(p));
+  $('#presetChips').appendChild(b);
+}
+function loadPreset(p) {
+  sketch.loadPreset(p);
+}
+
+// keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if (e.target.closest('input, textarea, select, dialog')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); sketch.undo(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === 'b') setTool('brush');
+  else if (e.key === 'e') setTool('eraser');
+  else if (e.key === 'r') $('#btnReset').click();
+  else if (e.key === ' ') { e.preventDefault(); $('#btnPlay').click(); }
+});
+
 window.addEventListener('resize', resizeCanvases);
 
 createSim();
+sketch.loadPreset(PRESETS[0], { snapshot: false });
 updateWindLabels();
 setMode('smoke');
 requestAnimationFrame(frame);

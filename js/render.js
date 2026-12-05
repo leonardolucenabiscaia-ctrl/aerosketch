@@ -137,13 +137,18 @@ export class Smoke {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-    this.max = 6000;
+    this.max = 20000;
     this.px = new Float32Array(this.max);
     this.py = new Float32Array(this.max);
     this.age = new Float32Array(this.max);
     this.lane = new Uint8Array(this.max);
+    this.phase = new Uint8Array(this.max);
     this.count = 0;
-    this.lanes = 22;
+    this.lanes = 26;
+    this.frame = 0;
+    // streaks concentrated where the car is (lower part of the tunnel)
+    this.yTop = 0.28;
+    this.yBot = 0.985;
   }
 
   clear() {
@@ -165,19 +170,23 @@ export class Smoke {
     ctx.globalCompositeOperation = 'lighter';
 
     // emit: one particle per lane per frame, lanes evenly spread over the height
-    for (let l = 0; l < this.lanes && this.count < this.max; l++) {
+    this.frame++;
+    const ph = (this.frame >> 2) & 1; // alternate bands every 4 frames -> visible motion
+    for (let l = 0; l < this.lanes && this.count < this.max && steps > 0; l++) {
       const k = this.count++;
+      const f = this.yTop + ((l + 0.5) / this.lanes) * (this.yBot - this.yTop);
       this.px[k] = 1 + Math.random() * 0.5;
-      this.py[k] = ((l + 0.5) / this.lanes) * (ny - 2) + 0.5 + (Math.random() - 0.5) * 0.4;
+      this.py[k] = f * ny + (Math.random() - 0.5) * 0.3;
       this.age[k] = 0;
       this.lane[k] = l;
+      this.phase[k] = ph;
     }
 
     const sub = Math.max(1, Math.ceil(steps / 4));
     const dt = steps / sub;
     ctx.lineWidth = Math.max(1, 1.1 * dpr);
     ctx.lineCap = 'round';
-    ctx.beginPath();
+    const paths = [new Path2D(), new Path2D()];
     let n = this.count;
     for (let k = 0; k < n; k++) {
       let x = this.px[k], y = this.py[k];
@@ -198,18 +207,22 @@ export class Smoke {
       if (dead) {
         // swap-remove
         n--;
-        this.px[k] = this.px[n]; this.py[k] = this.py[n]; this.age[k] = this.age[n]; this.lane[k] = this.lane[n];
+        this.px[k] = this.px[n]; this.py[k] = this.py[n]; this.age[k] = this.age[n];
+        this.lane[k] = this.lane[n]; this.phase[k] = this.phase[n];
         k--;
         continue;
       }
       this.px[k] = x;
       this.py[k] = y;
-      ctx.moveTo(x0 * sx, y0 * sy);
-      ctx.lineTo(x * sx + 0.01, y * sy);
+      const pa = paths[this.phase[k]];
+      pa.moveTo(x0 * sx, y0 * sy);
+      pa.lineTo(x * sx + 0.01, y * sy);
     }
     this.count = n;
-    ctx.strokeStyle = 'rgba(190, 230, 255, 0.55)';
-    ctx.stroke();
+    ctx.strokeStyle = 'rgba(200, 236, 255, 0.62)';
+    ctx.stroke(paths[0]);
+    ctx.strokeStyle = 'rgba(120, 190, 235, 0.32)';
+    ctx.stroke(paths[1]);
     ctx.globalCompositeOperation = 'source-over';
   }
 }
