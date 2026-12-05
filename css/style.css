@@ -275,8 +275,12 @@ input[type='range'] { width: 100%; accent-color: var(--accent); height: 22px; cu
   .layout { gap: 12px; }
   .tool span { display: none; }
   .tool { padding: 9px; }
-  .size input { width: 70px; }
-  .stage-bar { flex-wrap: nowrap; overflow-x: auto; }
+  .size { flex: 1; }
+  .size input { width: 100%; }
+  .stage-bar { flex-direction: column; }
+  .stage-bar .group { width: 100%; justify-content: space-between; }
+  .modebar { display: grid; grid-template-columns: repeat(3, 1fr); overflow: visible; }
+  .modebar button { padding: 8px 4px; font-size: 13.5px; }
   .legend { grid-template-columns: auto 1fr; }
   .legend-note { grid-column: 1 / -1; grid-row: auto; margin-top: 4px; }
   .panel-col { grid-template-columns: 1fr; }
@@ -287,3 +291,4 @@ input[type='range'] { width: 100%; accent-color: var(--accent); height: 22px; cu
 }
 
 #heatOut { color: var(--heat); }
+.challenge-on input:disabled, .challenge-on .seg button:disabled { opacity: .45; cursor: not-allowed; }

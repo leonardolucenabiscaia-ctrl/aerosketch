@@ -133,7 +133,7 @@
           <div><dt>Engine air temperature</dt><dd id="mEngine">–</dd></div>
         </dl>
         <p class="insight" id="insight">Draw a car or pick a preset to get a reading.</p>
-        <p class="disclaimer">These are <b>relative indices</b> for comparing shapes in this 2D simulation. They are not real-world Cd / Cl values.</p>
+        <p class="disclaimer">These are <b>relative indices</b> for comparing shapes in this 2D simulation (±5% run-to-run). They are not real-world Cd / Cl values. Both are normalised by frontal height and wind speed.</p>
       </section>
 
       <section class="card">
@@ -187,7 +187,11 @@
         <li><b>Heat:</b> temperature is a "passive scalar". It doesn't change the air density (no buoyancy), there is no radiation, and the heat that would escape sideways in 3D is modelled as a weak uniform cooling.</li>
         <li><b>Compressibility:</b> wind speed is capped (lattice Mach &lt; 0.15) to keep the method accurate and stable. You'll see faint pressure waves; they're an artefact of the method.</li>
         <li><b>Domain size:</b> the tunnel is short and has a ceiling, so a big shape blocks a noticeable fraction of the flow.</li>
+        <li><b>Ground clearance:</b> the presets sit a little higher than real cars, so the gap under the car is at least 3 grid cells and the underbody flow can be resolved.</li>
+        <li><b>Measurement noise:</b> readings are time averages of an unsteady flow. Even "settled" values wander by roughly ±5%, which is why the A/B table calls smaller differences "≈ same".</li>
       </ul>
+      <h3>A surprise worth knowing: the teardrop doesn't win here</h3>
+      <p>On the road a teardrop is the textbook low-drag shape. In this sandbox it loses to the sedan and the wedge. That's because at Re ≈ 1,000 the boundary layer is <em>laminar</em>, and a laminar boundary layer can't push against rising pressure. It separates just past the thickest point, and the whole tapering tail sits in dead air. On a real car (Re ≈ 10 million) the boundary layer is turbulent and stays attached down the tail. A wedge does well in 2D because its upper surface keeps rising until a sharp cut-off, so the flow never has to slow down along it. Low-Reynolds-number effects like this are exactly why wind-tunnel scale models and CFD settings have to be chosen carefully.</p>
       <h3>How do I know it works?</h3>
       <p>The <a href="validate.html">validation page</a> runs the classic textbook test: a cylinder in a stream. At low speed (Re = 20) it produces a steady, symmetric wake with a recirculation bubble of about 0.95 diameters (literature: ~0.93). At Re = 150 it sheds a von Kármán vortex street with a Strouhal number of about 0.20 (literature: 0.18 to 0.21). It also checks that mass is conserved and that no NaN shows up.</p>
     </div>

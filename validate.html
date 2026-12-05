@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AeroSketch 2D: solver validation</title>
+  <link rel="stylesheet" href="css/style.css" />
+  <style>
+    .wrap { max-width: 980px; margin: 0 auto; padding: 0 clamp(12px, 3vw, 28px) 40px; }
+    .wrap p { color: #c7d2e0; }
+    .vstage { position: relative; aspect-ratio: 320 / 128; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: #05080f; }
+    .vstage canvas { width: 100%; height: 100%; display: block; }
+    .vstage .lbl { position: absolute; left: 10px; top: 8px; font: 12px var(--mono); color: #9fb3c8; }
+    #liftPlot { width: 100%; height: 120px; display: block; margin-top: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+    .tests { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 8px; }
+    .tests li { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+    .tests b { display: inline-block; min-width: 64px; font-family: var(--mono); }
+    .tests .pass b { color: var(--good); } .tests .fail b { color: var(--bad); } .tests .run b { color: var(--accent); }
+    .tests small { font-family: var(--mono); font-size: 12px; display: inline; }
+    .tests .det { font-family: var(--mono); font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; }
+    .bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><div><h1>AeroSketch <span>2D</span>: validation</h1><p class="tagline">Does the solver reproduce textbook fluid mechanics?</p></div></div>
+    <nav class="topnav"><a class="btn ghost" href="index.html">← Back to the app</a></nav>
+  </header>
+  <main class="wrap">
+    <p>Before trusting any picture of air around a car, the solver has to pass the classic benchmark: a <b>circular cylinder in a uniform stream</b>.
+      At low Reynolds number (Re = 20) the flow must stay steady and mirror-symmetric, with two small recirculation bubbles behind the cylinder (length ≈ 0.93 diameters).
+      At Re = 150 the wake must become unstable and shed vortices alternately from the top and bottom (a von Kármán street) at a Strouhal number St = f·D/U of about 0.18–0.21.
+      The suite also checks that mass is conserved and that a worst-case run never produces NaN. The same code runs in Node: <code>node tests/run.mjs</code>.</p>
+    <button class="btn primary" id="run">Run validation (~2 minutes)</button>
+    <ul class="tests" id="tests"></ul>
+    <div class="vstage"><canvas id="view"></canvas><span class="lbl" id="lbl">vorticity</span></div>
+    <canvas id="liftPlot"></canvas>
+    <p><small>Plot: lift coefficient on the cylinder during the Re = 150 measurement window. Periodic oscillation = vortex shedding.</small></p>
+  </main>
+  <script type="module">
+    import { ALL_TESTS } from './js/validation.js';
+    import { FieldRenderer } from './js/render.js';
+    const view = document.getElementById('view');
+    const fr = new FieldRenderer(view);
+    const plot = document.getElementById('liftPlot');
+    const list = document.getElementById('tests');
+    const frame = () => new Promise((r) => requestAnimationFrame(r));
+
+    function drawLift(series) {
+      const dpr = devicePixelRatio || 1;
+      plot.width = plot.clientWidth * dpr; plot.height = plot.clientHeight * dpr;
+      const c = plot.getContext('2d'), W = plot.width, H = plot.height;
+      c.clearRect(0, 0, W, H);
+      if (!series || series.length < 2) return;
+      const max = Math.max(0.2, ...series.map(Math.abs));
+      c.strokeStyle = '#233042'; c.beginPath(); c.moveTo(0, H / 2); c.lineTo(W, H / 2); c.stroke();
+      c.strokeStyle = '#39c6f4'; c.lineWidth = 1.5 * dpr; c.beginPath();
+      series.forEach((v, k) => { const x = (k / (series.length - 1)) * W, y = H / 2 - (v / max) * (H / 2 - 6); k ? c.lineTo(x, y) : c.moveTo(x, y); });
+      c.stroke();
+    }
+
+    document.getElementById('run').addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      list.innerHTML = '';
+      let passed = 0;
+      for (const t of ALL_TESTS) {
+        const li = document.createElement('li');
+        li.className = 'run';
+        li.innerHTML = '<b>RUN</b> <span>…</span><div class="bar"><i></i></div>';
+        list.appendChild(li);
+        const t0 = performance.now();
+        const r = await t(async (label, p, sim, lift) => {
+          li.querySelector('span').textContent = label;
+          li.querySelector('i').style.width = `${Math.round(p * 100)}%`;
+          if (sim) {
+            if (fr.canvas.width !== sim.nx) fr.resize(sim.nx, sim.ny);
+            fr.draw(sim, 'vorticity');
+            document.getElementById('lbl').textContent = `${label} · ${sim.nx}×${sim.ny} · step ${sim.time}`;
+          }
+          if (lift) drawLift(lift.filter((_, k) => k % 10 === 0));
+          await frame();
+        });
+        const secs = ((performance.now() - t0) / 1000).toFixed(1);
+        li.className = r.pass ? 'pass' : 'fail';
+        li.innerHTML = `<b>${r.pass ? 'PASS' : 'FAIL'}</b> ${r.name} <small>(${secs}s)</small><div class="det">${r.details}</div>`;
+        if (r.data && r.data.series) drawLift(r.data.series);
+        if (r.pass) passed++;
+      }
+      const li = document.createElement('li');
+      li.className = passed === ALL_TESTS.length ? 'pass' : 'fail';
+      li.innerHTML = `<b>${passed}/${ALL_TESTS.length}</b> tests passed`;
+      list.appendChild(li);
+      e.target.disabled = false;
+    });
+  </script>
+</body>
+</html>

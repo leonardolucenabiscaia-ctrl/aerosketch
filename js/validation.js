@@ -21,7 +21,7 @@ export function makeCylinderCase({ nx = 320, ny = 128, D = 20, U = 0.06, Re = 20
   return { sim, cx, cy, D, U, Re, tau };
 }
 
-async function runSteps(sim, n, onChunk, chunk = 500) {
+async function runSteps(sim, n, onChunk, chunk = 200) {
   for (let s = 0; s < n; s += chunk) {
     if (!sim.step(Math.min(chunk, n - s))) return false;
     if (onChunk) await onChunk(sim, s + chunk, n);
@@ -86,7 +86,7 @@ export async function testVortexShedding(onProgress) {
   for (let s = 0; s < measure && ok2; s++) {
     ok2 = sim.step(1);
     lift.push(-sim.fy / (0.5 * U * U * D));
-    if (onProgress && s % 1000 === 0) await onProgress('Vortex shedding: measuring', s / measure, sim);
+    if (onProgress && s % 200 === 0) await onProgress('Vortex shedding: measuring', s / measure, sim, lift);
   }
   const mean = lift.reduce((a, b) => a + b, 0) / lift.length;
   let crossings = [];
@@ -105,7 +105,7 @@ export async function testVortexShedding(onProgress) {
       `lift coefficient amplitude = ${amp.toFixed(2)}, shedding period = ${period.toFixed(0)} steps, ` +
       `Strouhal number St = ${St.toFixed(3)} (literature ~0.18-0.21 unconfined; blockage here ` +
       `${((D / sim.ny) * 100).toFixed(0)}% raises it slightly)`,
-    data: { amp, St, period },
+    data: { amp, St, period, series: lift.filter((_, k) => k % 20 === 0) },
     sim,
   };
 }

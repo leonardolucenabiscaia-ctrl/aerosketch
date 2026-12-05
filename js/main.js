@@ -28,6 +28,7 @@ let heatCells = {};
 let geo = null;
 let lastMeasure = null;
 const saved = { A: null, B: null };
+let challengeTick = null;
 
 const stage = $('#stage');
 const fieldCanvas = $('#field');
@@ -38,7 +39,10 @@ const smoke = new Smoke(smokeCanvas);
 let sim;
 const sketch = new Sketch(uiCanvas, {
   onShape: () => { state.shapeDirty = true; },
-  onMarkers: () => { state.heatDirty = true; },
+  onMarkers: (final) => {
+    state.heatDirty = true;
+    if (final !== false) { stats?.reset(); syncSourceToggles(); }
+  },
 });
 
 function windFromSlider() {
@@ -265,7 +269,193 @@ $('#saveA').addEventListener('click', () => saveSlot('A'));
 $('#saveB').addEventListener('click', () => saveSlot('B'));
 $('#loadA').addEventListener('click', () => saved.A && sketch.restore(saved.A.drawing));
 $('#loadB').addEventListener('click', () => saved.B && sketch.restore(saved.B.drawing));
-let challengeTick = null;
+
+// ---------------- challenges ----------------
+const CHALLENGES = [
+  {
+    id: 'drag20',
+    title: 'Cut drag by 20%',
+    desc: 'Start from the box van and cut its drag index by at least 20% without changing its height. Tip: real vans gain a lot from rounded front corners.',
+    preset: 'brick',
+    cond: { wind: 70, visc: 75, ground: 'moving', heat: 0 },
+    baseline: true,
+    evaluate(m, base, g, baseGeo) {
+      const red = 1 - m.drag / base.drag;
+      const hOk = Math.abs(g.height - baseGeo.height) <= 1;
+      return {
+        score: red * 100,
+        text: `${(red * 100).toFixed(1)}% less drag`,
+        pass: hOk && red >= 0.2,
+        valid: hOk,
+        why: hOk ? 'the goal is 20%' : `the height changed from ${baseGeo.height} to ${g.height} cells, so keep the roof line where it was`,
+      };
+    },
+    fmtBest: (v) => `${v.toFixed(1)}% less drag`,
+  },
+  {
+    id: 'downforce',
+    title: 'Make downforce',
+    desc: 'Turn the F1 car\'s lift into downforce (negative lift index). Try bigger inverted wings, a lower nose or a diffuser.',
+    preset: 'f1',
+    cond: { wind: 70, visc: 75, ground: 'moving', heat: 0 },
+    baseline: false,
+    evaluate(m) {
+      return {
+        score: -m.lift,
+        text: m.lift < 0 ? `downforce index ${(-m.lift).toFixed(3)}` : `still lifting (+${m.lift.toFixed(3)})`,
+        pass: m.lift < 0,
+        valid: true,
+        why: 'the lift index must go below zero',
+      };
+    },
+    fmtBest: (v) => (v > 0 ? `downforce ${v.toFixed(3)}` : `lift ${(-v).toFixed(3)}`),
+  },
+  {
+    id: 'cool',
+    title: 'Keep the engine cool',
+    desc: 'At a gentle 35% wind and full heat output, make the air around the engine at least 15% cooler than in the stock sedan. Move the engine marker and/or reshape the body. Heat leaves fastest where the air moves fastest.',
+    preset: 'sedan',
+    cond: { wind: 35, visc: 75, ground: 'moving', heat: 100 },
+    baseline: true,
+    evaluate(m, base) {
+      const e = m.sourceHeat.engine, b = base.sourceHeat.engine;
+      if (e === undefined || b === undefined) return { score: -Infinity, text: 'engine turned off', pass: false, valid: false, why: 'the engine heat source must stay on' };
+      const red = 1 - e / b;
+      return {
+        score: red * 100,
+        text: red >= 0 ? `${(red * 100).toFixed(1)}% cooler engine air` : `${(-red * 100).toFixed(1)}% hotter engine air`,
+        pass: red >= 0.15,
+        valid: true,
+        why: 'the goal is 15% cooler',
+      };
+    },
+    fmtBest: (v) => `${v.toFixed(1)}% cooler`,
+  },
+];
+
+const BEST_KEY = 'aerosketch.best.v1';
+function loadBest() {
+  try { return JSON.parse(localStorage.getItem(BEST_KEY)) || {}; } catch { return {}; }
+}
+function saveBest(b) {
+  try { localStorage.setItem(BEST_KEY, JSON.stringify(b)); } catch { /* private mode / quota: ignore */ }
+}
+let best = loadBest();
+let active = null; // { def, phase: 'baseline' | 'editing', base, baseGeo, el }
+
+const LOCKED_CONTROLS = ['#wind', '#visc', '#heat', '[data-ground]', '[data-res]', '#sources input'];
+function lockControls(on) {
+  for (const sel of LOCKED_CONTROLS) document.querySelectorAll(sel).forEach((e) => { e.disabled = on; });
+  document.querySelector('.panel-col').classList.toggle('challenge-on', on);
+}
+
+function applyConditions(c) {
+  const setRange = (id, v) => { const e = $(id); e.value = v; e.dispatchEvent(new Event('input')); };
+  setRange('#wind', c.wind);
+  setRange('#visc', c.visc);
+  setRange('#heat', c.heat);
+  document.querySelector(`[data-ground="${c.ground}"]`).click();
+  for (const k of Object.keys(sketch.markers)) sketch.markers[k].on = true;
+  buildSourceToggles();
+  state.heatDirty = true;
+}
+
+function renderChallenges() {
+  const box = $('#challenges');
+  box.innerHTML = '';
+  for (const def of CHALLENGES) {
+    const el = document.createElement('div');
+    el.className = 'ch';
+    el.dataset.id = def.id;
+    const b = best[def.id];
+    el.innerHTML = `<h3>${def.title}</h3><p>${def.desc}</p>
+      <div class="row"><span class="best">${b !== undefined ? 'Best: ' + def.fmtBest(b.score) + (b.pass ? ' ★' : '') : 'Not tried yet'}</span>
+      <div class="btns"><button class="btn small primary" data-act="start">Start</button></div></div>
+      <div class="status" aria-live="polite"></div>`;
+    el.querySelector('[data-act=start]').addEventListener('click', () => startChallenge(def, el));
+    box.appendChild(el);
+  }
+}
+
+function setChallengeButtons(el, html) {
+  el.querySelector('.btns').innerHTML = html;
+  el.querySelector('[data-act=submit]')?.addEventListener('click', submitChallenge);
+  el.querySelector('[data-act=quit]')?.addEventListener('click', quitChallenge);
+  el.querySelector('[data-act=start]')?.addEventListener('click', () => startChallenge(CHALLENGES.find((c) => c.id === el.dataset.id), el));
+}
+
+function startChallenge(def, el) {
+  if (active) {
+    quitChallenge(true); // re-renders the list, so look the card up again
+    el = document.querySelector(`#challenges .ch[data-id="${def.id}"]`);
+  }
+  document.querySelectorAll('.ch').forEach((c) => c.classList.toggle('active', c === el));
+  active = { def, el, phase: def.baseline ? 'baseline' : 'editing' };
+  applyConditions(def.cond);
+  lockControls(true);
+  sketch.loadPreset(PRESETS.find((p) => p.id === def.preset));
+  if (def.baseline) {
+    sketch.locked = true;
+    el.querySelector('.status').textContent = 'Measuring the stock design first…';
+    setChallengeButtons(el, '<button class="btn small ghost" data-act="quit">Quit</button>');
+  } else {
+    el.querySelector('.status').textContent = 'Edit the car, then press Submit once the measurements have settled.';
+    setChallengeButtons(el, '<button class="btn small primary" data-act="submit" disabled>Submit</button><button class="btn small ghost" data-act="quit">Quit</button>');
+  }
+  // on small screens the stage is far above the card: bring the car back into view
+  if (window.matchMedia('(max-width: 1080px)').matches) stage.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
+function quitChallenge(silent) {
+  if (!active) return;
+  sketch.locked = false;
+  lockControls(false);
+  active.el.classList.remove('active');
+  active = null;
+  renderChallenges();
+  if (silent !== true) toast('Challenge closed.');
+}
+
+challengeTick = (m) => {
+  if (!active) return;
+  const { def, el } = active;
+  if (active.phase === 'baseline' && m.settled) {
+    active.base = structuredClone(m);
+    active.baseGeo = { height: geo.height };
+    active.phase = 'editing';
+    sketch.locked = false;
+    const what = def.id === 'cool' ? `engine air heat ${m.sourceHeat.engine.toFixed(0)}` : `drag index ${m.drag.toFixed(3)}`;
+    el.querySelector('.status').textContent = `Stock design: ${what}. Now edit the car and press Submit once the measurements have settled.`;
+    setChallengeButtons(el, '<button class="btn small primary" data-act="submit" disabled>Submit</button><button class="btn small ghost" data-act="quit">Quit</button>');
+  }
+  const sub = el.querySelector('[data-act=submit]');
+  if (sub) {
+    sub.disabled = !m.settled;
+    sub.textContent = m.settled ? 'Submit' : 'Measuring…';
+  }
+};
+
+function submitChallenge() {
+  if (!active || !lastMeasure || !lastMeasure.settled) return;
+  const { def, el } = active;
+  const r = def.evaluate(lastMeasure, active.base, geo, active.baseGeo);
+  const st = el.querySelector('.status');
+  st.className = 'status ' + (r.pass ? 'pass' : 'fail');
+  if (r.pass) {
+    const prev = best[def.id];
+    const isBest = !prev || !prev.pass || r.score > prev.score;
+    if (isBest) { best[def.id] = { score: r.score, pass: true }; saveBest(best); }
+    st.textContent = `✓ Passed: ${r.text}.${isBest ? ' New personal best!' : ''} Keep improving, or quit to free the controls.`;
+  } else {
+    if (r.valid && (!best[def.id] || (!best[def.id].pass && r.score > best[def.id].score))) {
+      best[def.id] = { score: r.score, pass: false };
+      saveBest(best);
+    }
+    st.textContent = `✗ Not yet: ${r.text}, but ${r.why}.`;
+  }
+  const b = best[def.id];
+  el.querySelector('.best').textContent = b ? 'Best: ' + def.fmtBest(b.score) + (b.pass ? ' ★' : '') : '';
+}
 
 // ---------------- heat ----------------
 function updateHeatSources() {
@@ -276,6 +466,12 @@ function updateHeatSources() {
     list.push({ key, x: m.x * sim.nx, y: m.y * sim.ny, power: k * SOURCE_POWER[key] });
   }
   heatCells = sim.setHeatSources(list);
+}
+
+function syncSourceToggles() {
+  document.querySelectorAll('#sources input').forEach((inp, k) => {
+    inp.checked = Object.values(sketch.markers)[k]?.on ?? true;
+  });
 }
 
 function buildSourceToggles() {
@@ -369,6 +565,11 @@ function loadPreset(p) {
   sketch.loadPreset(p);
 }
 
+// "How it works & limitations" dialog
+const how = $('#howDialog');
+for (const id of ['#btnHow', '#btnHow2']) $(id).addEventListener('click', () => how.showModal());
+how.addEventListener('click', (e) => { if (e.target === how) how.close(); }); // click on backdrop closes
+
 // keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   if (e.target.closest('input, textarea, select, dialog')) return;
@@ -382,10 +583,20 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('resize', resizeCanvases);
 
+// phones: lighter grid and a finer brush for the smaller car
+if (window.matchMedia('(max-width: 640px)').matches) {
+  state.res = 'low';
+  document.querySelectorAll('[data-res]').forEach((o) => o.setAttribute('aria-checked', String(o.dataset.res === 'low')));
+  $('#brushSize').value = 9;
+  sketch.setSize(9);
+}
 createSim();
+// handle for the curious (and for automated tests): open the console and play with window.aero
+window.aero = { get sim() { return sim; }, sketch, get stats() { return stats; }, state };
 sketch.loadPreset(PRESETS[0], { snapshot: false });
 buildSourceToggles();
 renderAB();
+renderChallenges();
 $('#heatOut').textContent = `${$('#heat').value}%`;
 updateWindLabels();
 setMode('smoke');

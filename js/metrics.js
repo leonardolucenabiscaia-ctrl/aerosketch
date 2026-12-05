@@ -1,10 +1,14 @@
 // Time-averaged flow statistics, forces (momentum exchange) and derived measurements.
 // No DOM access.
 
-export const AVG_STEPS = 1500; // time constant of the moving averages (lattice steps)
-export const SETTLE_STEPS = 4500; // steps after a change before readings are considered settled
+export const TRANSIENT = 2500; // steps discarded after any change (the flow adapts to the new shape)
+export const MIN_AVG = 4000; // minimum averaging window after the transient
+export const SETTLE_MAX = 20000; // accept the readings after this even if the flow keeps wandering
+const FIELD_TAU = 6000; // the averaged fields become a moving average with this time constant
 export const HEAT_REF = 0.35; // temperature that maps to heat index 100
 
+// Readings are plain cumulative means taken after the transient. A moving average would be biased
+// by slow vortex shedding (a box sheds with a period of ~3000 steps), a cumulative mean is not.
 export class FlowStats {
   constructor(N) {
     this.avgUx = new Float32Array(N);
@@ -14,24 +18,36 @@ export class FlowStats {
     this.reset();
   }
 
-  /** Forget the history (after the shape or the conditions change). Keeps fields as a warm start. */
+  /** Forget the history (after the shape or the conditions change). Fields are kept as a warm start. */
   reset() {
     this.steps = 0;
-    this.fx = 0;
-    this.fy = 0;
-    this.fresh = true;
+    this.nAcc = 0;
+    this.fxSum = 0;
+    this.fySum = 0;
+    this.fxFast = 0;
+    this.fyFast = 0;
+    this.fresh = this.fresh ?? true;
+    this.hist = [];
+    this.stable = false;
   }
 
+  /** Drag and lift force: cumulative mean once available, otherwise a quick moving average. */
+  get fx() { return this.nAcc > 0 ? this.fxSum / this.nAcc : this.fxFast; }
+  get fy() { return this.nAcc > 0 ? this.fySum / this.nAcc : this.fyFast; }
+
+  /** 0..1 progress; 1 once the transient is over, enough has been averaged and the mean has stopped drifting. */
   get settle() {
-    return Math.min(1, this.steps / SETTLE_STEPS);
+    if (this.steps >= SETTLE_MAX || (this.nAcc >= MIN_AVG && this.stable)) return 1;
+    return Math.min(0.97, this.steps / (TRANSIENT + MIN_AVG));
   }
 
   update(sim, steps) {
     if (steps <= 0) return;
     const { ux, uy, T, N } = sim;
-    // faster averaging right after a change so the picture catches up quickly
-    const tau = this.steps < SETTLE_STEPS * 0.5 ? AVG_STEPS * 0.4 : AVG_STEPS;
-    const a = this.fresh ? 1 : 1 - Math.exp(-steps / tau);
+    const inTransient = this.steps < TRANSIENT;
+    const a = this.fresh ? 1 : inTransient
+      ? 1 - Math.exp(-steps / 600) // follow the changing flow quickly
+      : Math.max(steps / (this.nAcc + steps), steps / FIELD_TAU); // running mean, then moving average
     const b = 1 - a;
     const { avgUx, avgUy, avgSpeed, avgT } = this;
     for (let i = 0; i < N; i++) {
@@ -41,12 +57,21 @@ export class FlowStats {
       avgSpeed[i] = b * avgSpeed[i] + a * Math.sqrt(u * u + v * v);
       avgT[i] = b * avgT[i] + a * T[i];
     }
-    // forces: average over the steps of this frame, then a moving average
-    const af = this.fresh ? 1 : 1 - Math.exp(-steps / AVG_STEPS);
-    this.fx += af * (sim.fxAvg - this.fx);
-    this.fy += af * (sim.fyAvg - this.fy);
+    const af = this.fresh ? 1 : 1 - Math.exp(-steps / 800);
+    this.fxFast += af * (sim.fxAvg - this.fxFast);
+    this.fyFast += af * (sim.fyAvg - this.fyFast);
     this.fresh = false;
     this.steps += steps;
+    if (!inTransient) {
+      this.fxSum += sim.fxAvg * steps;
+      this.fySum += sim.fyAvg * steps;
+      this.nAcc += steps;
+      // drift check: compare the cumulative mean with its value 2000 steps ago
+      this.hist.push([this.nAcc, this.fx]);
+      while (this.hist.length > 1 && this.hist[1][0] <= this.nAcc - 2000) this.hist.shift();
+      const [n0, f0] = this.hist[0];
+      this.stable = this.nAcc - n0 >= 1900 && Math.abs(this.fx - f0) <= 0.03 * Math.abs(this.fx) + 1e-7;
+    }
   }
 }
 
@@ -249,5 +274,5 @@ export function compare(row, a, b) {
   }
   if (Math.abs(a) < 1e-9) return null;
   const r = (b - a) / Math.abs(a);
-  return { text: (r > 0 ? '+' : '') + (r * 100).toFixed(1) + '%', marginal: Math.abs(r) < 0.03, sign: Math.sign(r) };
+  return { text: (r > 0 ? '+' : '') + (r * 100).toFixed(1) + '%', marginal: Math.abs(r) < 0.05, sign: Math.sign(r) };
 }

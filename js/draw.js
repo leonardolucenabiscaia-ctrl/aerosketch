@@ -163,7 +163,7 @@ export class Sketch {
       if (this.locked) return;
       if (e.button !== undefined && e.button > 0) return;
       const p = this._pos(e);
-      el.setPointerCapture(e.pointerId);
+      try { el.setPointerCapture(e.pointerId); } catch { /* some browsers refuse capture for synthetic/stale pointers */ }
       const hit = this._hitMarker(p);
       if (hit) {
         this._snapshot();
@@ -305,8 +305,9 @@ export class Sketch {
     }
 
     if (!showMarkers) return;
-    const r = 8 * dpr;
-    ctx.font = `600 ${8.5 * dpr}px system-ui, sans-serif`;
+    const k = Math.max(0.7, Math.min(1, W / dpr / 760)); // smaller markers on phones
+    const r = 8 * dpr * k;
+    ctx.font = `600 ${8.5 * dpr * k}px system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     for (const [k, m] of Object.entries(this.markers)) {
@@ -333,7 +334,7 @@ export class Sketch {
         ctx.fillRect(x - tw / 2, y - r - 22 * dpr, tw, 17 * dpr);
         ctx.fillStyle = '#e6edf6';
         ctx.fillText(info.label, x, y - r - 13.5 * dpr);
-        ctx.font = `600 ${8.5 * dpr}px system-ui, sans-serif`;
+        ctx.font = `600 ${8.5 * dpr * k}px system-ui, sans-serif`;
       }
     }
   }
