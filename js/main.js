@@ -3,7 +3,7 @@ import { LBM, MAX_U, minViscosity } from './lbm.js';
 import { FieldRenderer, Smoke, PALETTES, LEGENDS } from './render.js';
 import { Sketch, MARKERS } from './draw.js';
 import { FlowStats, HEAT_REF, geometry, measure, insight, AB_ROWS, compare } from './metrics.js';
-import { PRESETS, presetIcon } from './presets.js';
+import { PRESETS, FAMOUS, presetIcon } from './presets.js';
 
 const RES = { low: [192, 96], medium: [256, 128], high: [384, 192] };
 
@@ -38,7 +38,10 @@ const renderer = new FieldRenderer(fieldCanvas);
 const smoke = new Smoke(smokeCanvas);
 let sim;
 const sketch = new Sketch(uiCanvas, {
-  onShape: () => { state.shapeDirty = true; },
+  onShape: () => {
+    state.shapeDirty = true;
+    document.querySelectorAll('.chip.active').forEach((c) => c.classList.remove('active'));
+  },
   onMarkers: (final) => {
     state.heatDirty = true;
     if (final !== false) { stats?.reset(); syncSourceToggles(); }
@@ -553,16 +556,24 @@ $('#brushSize').addEventListener('input', (e) => sketch.setSize(+e.target.value)
 $('#btnUndo').addEventListener('click', () => { if (!sketch.undo()) toast('Nothing to undo'); });
 $('#btnClear').addEventListener('click', () => sketch.clear());
 
-// presets
-for (const p of PRESETS) {
-  const b = document.createElement('button');
-  b.className = 'chip';
-  b.innerHTML = presetIcon(p) + `<span>${p.name}</span>`;
-  b.addEventListener('click', () => loadPreset(p));
-  $('#presetChips').appendChild(b);
+// presets: generic shapes + famous cars
+function addChips(list, box) {
+  for (const p of list) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.dataset.preset = p.id;
+    b.innerHTML = presetIcon(p) + `<span>${p.name}</span>`;
+    if (p.info) b.title = `${p.name}: ${p.info}`;
+    b.addEventListener('click', () => loadPreset(p));
+    box.appendChild(b);
+  }
 }
+addChips(PRESETS, $('#presetChips'));
+addChips(FAMOUS, $('#famousChips'));
 function loadPreset(p) {
   sketch.loadPreset(p);
+  document.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c.dataset.preset === p.id));
+  toast(p.info ? `${p.name} · ${p.info}` : `${p.name} loaded`, false, 2600);
 }
 
 // "How it works & limitations" dialog

@@ -15,6 +15,7 @@ A real-time 2D wind tunnel in the browser: sketch a car profile and watch a Latt
 ## What it does
 
 - **Draw the car freehand** (mouse or touch) with brush, eraser, undo and clear, or start from a preset: sedan, hatchback, F1 with wings, wedge, brick (worst case) and teardrop. Every preset stays editable.
+- **11 famous cars** to load and modify: Bugatti Chiron, Ferrari F40, Lamborghini Countach, Porsche 911, BMW M4, Tesla Model 3, Toyota Prius, VW Beetle (Fusca), VW Kombi, Mercedes G-Class and Tesla Cybertruck. They're approximate side silhouettes drawn from public dimensions (length, height, wheelbase, tyre size), not official CAD data. Car names are trademarks of their owners and are used only to identify the shapes. Electric cars come without an exhaust heat source.
 - **The flow updates as you draw.** The shape is fed into the solver on every stroke.
 - **Six views:** smoke tracers, velocity, pressure (Cp), vorticity, temperature and dead air (regions where the time-averaged air is almost still).
 - **Heat sources** for the engine, front and rear brakes and the exhaust. They're draggable markers, and the wind carries their heat away. Where the air stalls, the heat builds up.
@@ -64,6 +65,20 @@ The solver (`js/lbm.js`) and the metrics (`js/metrics.js`) never touch the DOM, 
 | Worst case: sharp box, max wind, min viscosity, 16k steps | mean density drift 0.02%, no NaN | stable |
 
 Force signs were also checked with an inclined plate (±10° gives ±lift, C<sub>l</sub> ≈ 0.72).
+
+### Famous cars, ranked by this 2D model
+
+Drag index at the default settings (70% wind, Re ≈ 1,000, moving ground, 256 × 128). Lower is better.
+
+| Car | Drag index | | Car | Drag index |
+|---|---|---|---|---|
+| Lamborghini Countach | 1.56 | | Porsche 911 | 1.83 |
+| Ferrari F40 | 1.65 | | Toyota Prius | 1.97 |
+| Bugatti Chiron | 1.74 | | VW Beetle (Fusca) | 2.43 |
+| BMW M4 | 1.80 | | Mercedes G-Class | 2.47 |
+| Tesla Model 3 / Cybertruck | 1.82 | | VW Kombi | 5.50 |
+
+The extremes agree with intuition: the low supercars come out best and the flat-fronted Kombi worst. The Prius lands mid-table even though it's one of the slipperiest cars on the road. Its Kamm tail relies on a turbulent 3D boundary layer that this 2D, low-Re model doesn't have (see Limitations).
 
 ## Limitations (please read)
 

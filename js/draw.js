@@ -81,9 +81,11 @@ export class Sketch {
     ctx.fill(new Path2D(p.path));
     ctx.restore();
     this.wheelR = p.wheelR;
-    for (const [k, [cx, cy]] of Object.entries(p.markers)) {
-      const [x, y] = carToDomain(cx, cy);
-      this.markers[k] = { ...this.markers[k], x, y };
+    for (const k of Object.keys(this.markers)) {
+      const pos = p.markers[k];
+      if (!pos) { this.markers[k] = { ...this.markers[k], on: false }; continue; } // e.g. no exhaust on an EV
+      const [x, y] = carToDomain(pos[0], pos[1]);
+      this.markers[k] = { ...this.markers[k], x, y, on: true };
     }
     this._changed(true);
     this.onMarkers();
